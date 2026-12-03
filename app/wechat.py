@@ -412,6 +412,7 @@ async def upload_wechat_draft(
                     "mode": "real",
                     "publish_mode": PUBLISH_MODE,
                     "thumb_media_id": thumb_media_id,
+                    "errcode": (draft_data or {}).get("errcode") if isinstance(draft_data, dict) else None,
                     "error": f"创建公众号草稿失败: {(draft_data or {}).get('errmsg', draft_data)}",
                     "response": draft_data or {},
                 }

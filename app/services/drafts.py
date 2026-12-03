@@ -106,51 +106,80 @@ async def execute_draft_upload(
 ) -> dict[str, Any]:
     date_str = validate_date(article_date)
     async with _DRAFT_UPLOAD_LOCK:
-        with get_conn() as conn:
-            art = conn.execute("SELECT * FROM articles WHERE date = ?", (date_str,)).fetchone()
-            if not art:
-                raise HTTPException(status_code=404, detail=f"未找到文章: {date_str}")
-            cfg = get_settings_dict(conn)
-            max_attempts = max(1, int(cfg.get("draft_retry_max_attempts", "5") or "5"))
-            prev_attempts = 0
-            prev_thumb_media_id = ""
-            if retry_task_id is not None:
-                prev_row = conn.execute(
-                    "SELECT attempts, max_attempts, thumb_media_id FROM draft_tasks WHERE id = ?",
-                    (retry_task_id,),
-                ).fetchone()
-                if not prev_row:
-                    raise HTTPException(status_code=404, detail="草稿任务不存在")
-                prev_attempts = int(prev_row["attempts"] or 0)
-                if prev_row["max_attempts"]:
-                    max_attempts = max(max_attempts, int(prev_row["max_attempts"]))
-                raw_thumb = str(prev_row["thumb_media_id"] or "").strip()
-                if raw_thumb and not raw_thumb.startswith("mock_"):
-                    prev_thumb_media_id = raw_thumb
+        def _load_draft_context() -> tuple[dict[str, Any], dict[str, str], int, int, str]:
+            with get_conn() as conn:
+                art_row = conn.execute("SELECT * FROM articles WHERE date = ?", (date_str,)).fetchone()
+                if not art_row:
+                    raise HTTPException(status_code=404, detail=f"未找到文章: {date_str}")
+                cfg_dict = get_settings_dict(conn)
+                max_att = max(1, int(cfg_dict.get("draft_retry_max_attempts", "5") or "5"))
+                p_attempts = 0
+                p_thumb = ""
+                if retry_task_id is not None:
+                    prev_row = conn.execute(
+                        "SELECT attempts, max_attempts, thumb_media_id FROM draft_tasks WHERE id = ?",
+                        (retry_task_id,),
+                    ).fetchone()
+                    if not prev_row:
+                        raise HTTPException(status_code=404, detail="草稿任务不存在")
+                    p_attempts = int(prev_row["attempts"] or 0)
+                    if prev_row["max_attempts"]:
+                        max_att = max(max_att, int(prev_row["max_attempts"]))
+                    raw_thumb = str(prev_row["thumb_media_id"] or "").strip()
+                    if raw_thumb and not raw_thumb.startswith("mock_"):
+                        p_thumb = raw_thumb
+                if not p_thumb:
+                    reuse_row = conn.execute(
+                        """
+                        SELECT thumb_media_id FROM draft_tasks
+                        WHERE article_date = ?
+                          AND thumb_media_id != ''
+                          AND thumb_media_id NOT LIKE 'mock_%'
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (date_str,),
+                    ).fetchone()
+                    if reuse_row:
+                        raw_thumb = str(reuse_row["thumb_media_id"] or "").strip()
+                        if raw_thumb and not raw_thumb.startswith("mock_"):
+                            p_thumb = raw_thumb
+                return dict(art_row), cfg_dict, max_att, p_attempts, p_thumb
+
+        art, cfg, max_attempts, prev_attempts, prev_thumb_media_id = await asyncio.to_thread(_load_draft_context)
 
         art_dir = get_data_dir() / "articles" / date_str
         html_path = art_dir / "article.html"
         cover_path = art_dir / "cover.png"
-        html_content = html_path.read_text(encoding="utf-8") if html_path.exists() else ""
+        html_content = await asyncio.to_thread(
+            lambda: html_path.read_text(encoding="utf-8") if html_path.exists() else ""
+        )
 
-        # Re-pushing a media-cleaned article: regenerate cover.png cleanly instead of failing into retries
+        appid = cfg.get("wechat_appid", "")
+        appsecret = cfg.get("wechat_appsecret", "")
+        mock_mode = cfg.get("wechat_mock_mode", "true").lower() == "true"
+        is_real_mode = not (mock_mode or not appid.strip() or not appsecret.strip())
+
+        # Reuse persisted thumb_media_id in real mode without regenerating cover.png preemptively.
+        # Only regenerate before upload when in mock mode or when no reusable thumb_media_id exists.
         cover_regenerated = False
-        if not cover_path.exists() and (
+        need_cover_file = (not is_real_mode) or (not prev_thumb_media_id)
+        if need_cover_file and not cover_path.exists() and (
             art["status"] in ("draft_uploaded", "published_manual")
             or not str(art["cover_path"] or "").strip()
         ):
             await asyncio.to_thread(generate_cover_png, cover_path, f"{date_str}:{art['title']}")
             cover_regenerated = True
-            with get_conn() as conn:
-                conn.execute(
-                    "UPDATE articles SET cover_path = ?, updated_at = ? WHERE date = ?",
-                    (f"articles/{date_str}/cover.png", now_iso(), date_str),
-                )
-            invalidate_disk_usage_cache()
 
-        appid = cfg.get("wechat_appid", "")
-        appsecret = cfg.get("wechat_appsecret", "")
-        mock_mode = cfg.get("wechat_mock_mode", "true").lower() == "true"
+            def _mark_cover_path() -> None:
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE articles SET cover_path = ?, updated_at = ? WHERE date = ?",
+                        (f"articles/{date_str}/cover.png", now_iso(), date_str),
+                    )
+                invalidate_disk_usage_cache()
+
+            await asyncio.to_thread(_mark_cover_path)
 
         upload_fn = _resolve_upload_wechat_draft()
         upload_kwargs: dict[str, Any] = {
@@ -169,6 +198,31 @@ async def execute_draft_upload(
             upload_kwargs["existing_thumb_media_id"] = prev_thumb_media_id
 
         result = await upload_fn(**upload_kwargs)
+
+        # If reused thumb_media_id expired/invalid (40007) and local cover.png was cleaned, regenerate and retry once
+        resp_payload = result.get("response") if isinstance(result.get("response"), dict) else {}
+        errcode = result.get("errcode") if result.get("errcode") is not None else resp_payload.get("errcode")
+        if (
+            not result.get("ok")
+            and prev_thumb_media_id
+            and errcode == 40007
+            and not cover_path.exists()
+        ):
+            await asyncio.to_thread(generate_cover_png, cover_path, f"{date_str}:{art['title']}")
+            cover_regenerated = True
+
+            def _mark_cover_path_retry() -> None:
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE articles SET cover_path = ?, updated_at = ? WHERE date = ?",
+                        (f"articles/{date_str}/cover.png", now_iso(), date_str),
+                    )
+                invalidate_disk_usage_cache()
+
+            await asyncio.to_thread(_mark_cover_path_retry)
+            prev_thumb_media_id = ""
+            upload_kwargs.pop("existing_thumb_media_id", None)
+            result = await upload_fn(**upload_kwargs)
 
         ts = now_iso()
         ok = bool(result.get("ok"))
@@ -516,8 +570,8 @@ async def publish_news_to_draft(news_id: str) -> dict[str, Any]:
                     "news_translated",
                     bundle["author"],
                     PUBLISH_MODE,
-                    1,
-                    0,
+                    1 if bundle.get("review", {}).get("passed", True) else 0,
+                    1 if bundle.get("review", {}).get("needs_manual_review") else 0,
                     "ready",
                     bundle["word_count"],
                     bundle["sources_count"],

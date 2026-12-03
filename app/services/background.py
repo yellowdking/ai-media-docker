@@ -17,13 +17,17 @@ from .drafts import process_due_draft_retries
 logger = logging.getLogger("ai_media.background")
 
 
+def _get_settings_sync() -> dict[str, str]:
+    with get_conn() as conn:
+        return get_settings_dict(conn)
+
+
 async def daily_backup_loop() -> None:
     """Background loop for daily SQLite backup and expired disk cleanup (incoming/ + articles/)."""
     await asyncio.sleep(15)
     while True:
         try:
-            with get_conn() as conn:
-                cfg = get_settings_dict(conn)
+            cfg = await asyncio.to_thread(_get_settings_sync)
             await asyncio.to_thread(cleanup_old_data, trigger="scheduled")
             if cfg.get("auto_backup_enabled", "true").lower() == "true":
                 already_done = await asyncio.to_thread(has_scheduled_backup_today)

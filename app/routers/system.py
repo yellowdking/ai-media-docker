@@ -133,8 +133,7 @@ async def update_config(payload: SettingsUpdate) -> dict[str, Any]:
     return await asyncio.to_thread(_apply_config_update, payload)
 
 
-@router.get("/backups")
-async def list_backups() -> dict[str, Any]:
+def _list_backups_sync() -> dict[str, Any]:
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM backups ORDER BY id DESC LIMIT 100").fetchall()
         cfg = get_settings_dict(conn)
@@ -143,6 +142,11 @@ async def list_backups() -> dict[str, Any]:
         "count": len(rows),
         "retain_count": int(cfg.get("backup_retain_count", "7") or "7"),
     }
+
+
+@router.get("/backups")
+async def list_backups() -> dict[str, Any]:
+    return await asyncio.to_thread(_list_backups_sync)
 
 
 @router.post("/backups/run")

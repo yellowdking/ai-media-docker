@@ -21,12 +21,11 @@ from ..utils import DATE_RE
 router = APIRouter(prefix="/api/publish-records", tags=["publish-records"])
 
 
-@router.get("")
-async def list_publish_records(
-    q: str | None = None,
-    status: str | None = None,
-    limit: int = Query(default=100, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+def _list_publish_records_sync(
+    q: str | None,
+    status: str | None,
+    limit: int,
+    offset: int,
 ) -> dict[str, Any]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -48,8 +47,7 @@ async def list_publish_records(
     return {"items": items, "count": len(items), "total": total}
 
 
-@router.patch("/{record_id}")
-async def update_publish_record(record_id: int, payload: PublishRecordUpdate) -> dict[str, Any]:
+def _update_publish_record_sync(record_id: int, payload: PublishRecordUpdate) -> dict[str, Any]:
     ts = now_iso()
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM publish_records WHERE id = ?", (record_id,)).fetchone()
@@ -78,6 +76,21 @@ async def update_publish_record(record_id: int, payload: PublishRecordUpdate) ->
             )
         updated = conn.execute("SELECT * FROM publish_records WHERE id = ?", (record_id,)).fetchone()
     return {"ok": True, "item": dict(updated)}
+
+
+@router.get("")
+async def list_publish_records(
+    q: str | None = None,
+    status: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    return await asyncio.to_thread(_list_publish_records_sync, q, status, limit, offset)
+
+
+@router.patch("/{record_id}")
+async def update_publish_record(record_id: int, payload: PublishRecordUpdate) -> dict[str, Any]:
+    return await asyncio.to_thread(_update_publish_record_sync, record_id, payload)
 
 
 def _batch_delete_publish_records_sync(payload: PublishRecordBatchDeleteRequest) -> dict[str, Any]:

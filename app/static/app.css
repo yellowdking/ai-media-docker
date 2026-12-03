@@ -885,6 +885,32 @@ tbody tr:hover td { background: #f8fafc; }
   font-size: 13px;
 }
 .meta-box h4 { font-size: 13px; font-weight: 700; margin-bottom: 8px; }
+.edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.edit-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 14px;
+}
+.edit-form-grid .field { margin-bottom: 0; }
+.edit-md-textarea {
+  min-height: 300px;
+  height: 40vh;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
 
 /* ---------- Slide-over Task Log Drawer ---------- */
 .drawer-backdrop {
@@ -1025,5 +1051,9 @@ tbody tr:hover td { background: #f8fafc; }
   .form-grid { grid-template-columns: 1fr; }
   .toolbar input[type="text"],
   .filter-bar input[type="text"] { min-width: 150px; flex: 1; }
+  .row-actions { flex-wrap: wrap; }
+  .modal-box { width: 98vw; max-height: 94vh; }
+  .edit-form-grid { grid-template-columns: 1fr; }
+  .edit-md-textarea { min-height: 240px; height: 36vh; }
   .hide-mobile { display: none; }
 }

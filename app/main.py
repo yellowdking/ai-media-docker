@@ -1,4 +1,4 @@
-"""AI Media Debian FastAPI backend & Chinese Admin UI server (v1.3.0).
+"""AI Media Debian FastAPI backend & Chinese Admin UI server (v1.4.0).
 
 Hard constraints:
 - All persistent data under DATA_DIR (/data -> /opt/ai-media/data).
@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -22,9 +24,12 @@ from fastapi.staticfiles import StaticFiles
 from .auth import (
     AUTH_EXEMPT_PATHS,
     AUTH_EXEMPT_PREFIXES,
+    SESSION_COOKIE_NAME,
     get_admin_credentials,
+    is_csrf_origin_valid,
     is_localhost_request,
     is_request_authenticated,
+    verify_basic_auth,
 )
 from .db import (
     ensure_data_dirs,
@@ -50,10 +55,14 @@ from .services.background import daily_backup_loop, draft_retry_loop
 from .utils import is_wechat_configured_from_cfg
 from .wechat import PUBLISH_MODE, upload_wechat_draft
 
-APP_VERSION = "1.3.0"
+logger = logging.getLogger("ai_media.main")
+
+APP_VERSION = "1.4.0"
 APP_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = APP_DIR / "templates"
 STATIC_DIR = APP_DIR / "static"
+
+_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 # Lightweight ETag cache for templates/index.html keyed by (mtime_ns, size)
 _INDEX_HTML_CACHE: tuple[int, int, str, str] | None = None
@@ -79,7 +88,13 @@ def _load_index_html_with_etag() -> tuple[str, str]:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    init_db()
+    _, admin_password = get_admin_credentials()
+    session_secret = os.environ.get("SESSION_SECRET", "").strip()
+    if admin_password and not session_secret:
+        logger.warning(
+            "ADMIN_PASSWORD 已设置但 SESSION_SECRET 为空，建议在生产环境配置独立的 SESSION_SECRET"
+        )
+    await asyncio.to_thread(init_db)
     backup_task = asyncio.create_task(daily_backup_loop())
     retry_task = asyncio.create_task(draft_retry_loop())
     try:
@@ -103,7 +118,7 @@ app = FastAPI(
 
 @app.middleware("http")
 async def admin_auth_middleware(request: Request, call_next):
-    _, admin_password = get_admin_credentials()
+    admin_user, admin_password = get_admin_credentials()
     if not admin_password:
         return await call_next(request)
 
@@ -116,13 +131,26 @@ async def admin_auth_middleware(request: Request, call_next):
     ):
         return await call_next(request)
 
-    if is_request_authenticated(request):
-        return await call_next(request)
+    if not is_request_authenticated(request):
+        return JSONResponse(
+            status_code=401,
+            content={"detail": "未登录或登录已过期"},
+        )
 
-    return JSONResponse(
-        status_code=401,
-        content={"detail": "未登录或登录已过期"},
-    )
+    if (
+        request.method.upper() in _WRITE_METHODS
+        and not path.startswith("/api/auth/")
+        and not is_localhost_request(request)
+        and bool(request.cookies.get(SESSION_COOKIE_NAME, ""))
+        and not verify_basic_auth(request.headers.get("authorization", ""), admin_user, admin_password)
+        and not is_csrf_origin_valid(request)
+    ):
+        return JSONResponse(
+            status_code=403,
+            content={"detail": "跨站请求来源校验失败"},
+        )
+
+    return await call_next(request)
 
 
 app.add_middleware(GZipMiddleware, minimum_size=500)
@@ -138,8 +166,7 @@ app.include_router(logs.router)
 app.include_router(system.router)
 
 
-@app.get("/health")
-async def health() -> dict[str, Any]:
+def _build_health_sync() -> dict[str, Any]:
     ensure_data_dirs()
     db_info = get_db_health()
     disk_info = get_data_disk_usage()
@@ -176,9 +203,14 @@ async def health() -> dict[str, Any]:
     }
 
 
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    return await asyncio.to_thread(_build_health_sync)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def admin_ui(request: Request) -> Response:
-    content, etag = _load_index_html_with_etag()
+    content, etag = await asyncio.to_thread(_load_index_html_with_etag)
     headers = {"ETag": etag, "Cache-Control": "no-cache"}
     if_none_match = (request.headers.get("if-none-match") or "").strip()
     if if_none_match and (if_none_match == etag or if_none_match == f"W/{etag}"):

@@ -247,3 +247,196 @@ def sanitize_wechat_html(html_content: str) -> str:
     sanitizer.feed(html_content)
     sanitizer.close()
     return sanitizer.get_html()
+
+
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_MD_HR_RE = re.compile(r"^\s*(?:[-*_]\s*){3,}$")
+_MD_UL_RE = re.compile(r"^\s*[-*+]\s+(.+)$")
+_MD_OL_RE = re.compile(r"^\s*\d+\.\s+(.+)$")
+_MD_QUOTE_RE = re.compile(r"^\s*>\s?(.*)$")
+
+
+def _render_inline_md(text: str) -> str:
+    """Render inline Markdown formatting to HTML with code-span protection."""
+    code_spans: list[str] = []
+
+    def _save_code(match: re.Match[str]) -> str:
+        idx = len(code_spans)
+        inner = html.escape(match.group(1), quote=False)
+        code_spans.append(
+            f'<code style="background:#f1f5f9;padding:1px 5px;border-radius:4px;font-size:13px;">{inner}</code>'
+        )
+        return f"\x00CODE{idx}\x00"
+
+    protected = re.sub(r"`([^`\n]+)`", _save_code, text)
+    escaped = html.escape(protected, quote=False)
+
+    # Images before links so ![alt](url) isn't captured as [alt](url)
+    escaped = re.sub(
+        r"!\[([^\]]*)\]\(([^)\s]+)\)",
+        lambda m: (
+            f'<img src="{html.escape(html.unescape(m.group(2)), quote=True)}" '
+            f'alt="{html.escape(html.unescape(m.group(1)), quote=True)}" '
+            f'style="max-width:100%;height:auto;border-radius:6px;margin:8px 0;">'
+        ),
+        escaped,
+    )
+    escaped = re.sub(
+        r"\[([^\]]+)\]\(([^)\s]+)\)",
+        lambda m: (
+            f'<a href="{html.escape(html.unescape(m.group(2)), quote=True)}" '
+            f'style="color:#2563eb;text-decoration:underline;">{m.group(1)}</a>'
+        ),
+        escaped,
+    )
+    escaped = re.sub(r"\*\*([^*\n]+)\*\*", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"__([^_\n]+)__", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"~~([^~\n]+)~~", r"<del>\1</del>", escaped)
+    escaped = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", escaped)
+    escaped = re.sub(
+        r"(?:(?<=^)|(?<=[\s(]))_([^_\n]+)_(?=$|[\s.,!?;:)\uff0c\u3002\uff01\uff1f\uff1b\uff1a])",
+        r"<em>\1</em>",
+        escaped,
+    )
+
+    for idx, code_html in enumerate(code_spans):
+        escaped = escaped.replace(f"\x00CODE{idx}\x00", code_html)
+    return escaped
+
+
+def markdown_to_wechat_html(markdown_text: str, title: str = "") -> str:
+    """Convert Markdown text into WeChat-compatible inline-styled HTML and sanitize it."""
+    raw = (markdown_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        if not title.strip():
+            return ""
+        raw = f"# {title.strip()}"
+
+    lines = raw.split("\n")
+    blocks: list[str] = []
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+
+        if not stripped:
+            i += 1
+            continue
+
+        # Fenced code block
+        if stripped.startswith("```"):
+            code_lines: list[str] = []
+            i += 1
+            while i < n and not lines[i].strip().startswith("```"):
+                code_lines.append(html.escape(lines[i], quote=False))
+                i += 1
+            if i < n:
+                i += 1
+            code_body = "\n".join(code_lines)
+            blocks.append(
+                '<pre style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;'
+                'padding:12px 14px;overflow-x:auto;font-size:13px;line-height:1.6;margin:0 0 16px 0;">'
+                f"<code>{code_body}</code></pre>"
+            )
+            continue
+
+        # Headings
+        hm = _MD_HEADING_RE.match(stripped)
+        if hm:
+            level = len(hm.group(1))
+            content = _render_inline_md(hm.group(2))
+            if level == 1:
+                blocks.append(
+                    f'<h1 style="margin:0 0 16px 0;font-size:22px;line-height:1.4;color:#0f172a;">{content}</h1>'
+                )
+            elif level == 2:
+                blocks.append(
+                    f'<h2 style="margin:22px 0 12px 0;font-size:18px;line-height:1.4;color:#0f172a;'
+                    f'border-bottom:1px solid #e2e8f0;padding-bottom:6px;">{content}</h2>'
+                )
+            elif level == 3:
+                blocks.append(
+                    f'<h3 style="margin:18px 0 10px 0;font-size:16px;line-height:1.45;color:#1e293b;">{content}</h3>'
+                )
+            else:
+                blocks.append(
+                    f'<h{level} style="margin:14px 0 8px 0;font-size:15px;color:#334155;">{content}</h{level}>'
+                )
+            i += 1
+            continue
+
+        # Horizontal rule
+        if _MD_HR_RE.match(stripped):
+            blocks.append('<hr style="border:none;border-top:1px solid #e2e8f0;margin:18px 0;">')
+            i += 1
+            continue
+
+        # Blockquote
+        if _MD_QUOTE_RE.match(line):
+            quote_lines: list[str] = []
+            while i < n and (qm := _MD_QUOTE_RE.match(lines[i])):
+                qtext = qm.group(1).strip()
+                if qtext:
+                    quote_lines.append(_render_inline_md(qtext))
+                i += 1
+            inner_quote = "<br>".join(quote_lines)
+            blocks.append(
+                '<blockquote style="margin:0 0 16px 0;padding:10px 14px;border-left:4px solid #2563eb;'
+                f'background:#f8fafc;color:#475569;border-radius:4px;line-height:1.75;">{inner_quote}</blockquote>'
+            )
+            continue
+
+        # Unordered list
+        if _MD_UL_RE.match(line):
+            items: list[str] = []
+            while i < n and (um := _MD_UL_RE.match(lines[i])):
+                items.append(
+                    f'<li style="margin:5px 0;line-height:1.75;color:#1e293b;">{_render_inline_md(um.group(1).strip())}</li>'
+                )
+                i += 1
+            blocks.append(f'<ul style="margin:0 0 16px 0;padding-left:22px;font-size:15px;">{"".join(items)}</ul>')
+            continue
+
+        # Ordered list
+        if _MD_OL_RE.match(line):
+            items = []
+            while i < n and (om := _MD_OL_RE.match(lines[i])):
+                items.append(
+                    f'<li style="margin:5px 0;line-height:1.75;color:#1e293b;">{_render_inline_md(om.group(1).strip())}</li>'
+                )
+                i += 1
+            blocks.append(f'<ol style="margin:0 0 16px 0;padding-left:22px;font-size:15px;">{"".join(items)}</ol>')
+            continue
+
+        # Paragraph
+        para_parts: list[str] = []
+        while i < n:
+            cur = lines[i]
+            cur_s = cur.strip()
+            if (
+                not cur_s
+                or cur_s.startswith("```")
+                or _MD_HEADING_RE.match(cur_s)
+                or _MD_HR_RE.match(cur_s)
+                or _MD_QUOTE_RE.match(cur)
+                or _MD_UL_RE.match(cur)
+                or _MD_OL_RE.match(cur)
+            ):
+                break
+            para_parts.append(_render_inline_md(cur_s))
+            i += 1
+        if para_parts:
+            blocks.append(
+                f'<p style="margin:0 0 16px 0;line-height:1.85;font-size:16px;color:#1f2937;">'
+                f'{"<br>".join(para_parts)}</p>'
+            )
+
+    wrapped = (
+        '<section style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif;'
+        'max-width:680px;margin:0 auto;padding:12px 8px;color:#1f2937;">'
+        f'{"".join(blocks)}'
+        "</section>"
+    )
+    return sanitize_wechat_html(wrapped)

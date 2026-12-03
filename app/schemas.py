@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+import re
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
 
 
 class LoginRequest(BaseModel):
@@ -13,6 +16,41 @@ class LoginRequest(BaseModel):
 
 class NewsUpdate(BaseModel):
     status: str = Field(..., pattern="^(candidate|selected|ignored)$")
+
+
+class NewsBatchRequest(BaseModel):
+    ids: list[str] = Field(default_factory=list)
+    action: Literal["ignore", "candidate", "delete"]
+    all: bool = False
+    status: str | None = None
+    category: str | None = None
+    date: str | None = None
+    q: str | None = None
+
+
+class ArticleUpdateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+    subtitle: str = Field(default="", max_length=300)
+    category: str = Field(default="AI新闻", max_length=64)
+    author: str = Field(default="资讯后台管理系统", max_length=64)
+    article_md: str = Field(..., min_length=20)
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            raise ValueError("文章标题不能为空")
+        if len(clean) > 120:
+            raise ValueError("文章标题不能超过 120 个字符")
+        return clean
+
+    @field_validator("article_md")
+    @classmethod
+    def _validate_article_md(cls, value: str) -> str:
+        if len(re.sub(r"\s+", "", value or "")) < 20:
+            raise ValueError("正文内容至少需要 20 个非空白字符")
+        return value
 
 
 class DraftUploadRequest(BaseModel):

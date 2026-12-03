@@ -158,18 +158,6 @@ CREATE TABLE IF NOT EXISTS articles (
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS images (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    date TEXT NOT NULL,
-    filename TEXT NOT NULL,
-    rel_path TEXT NOT NULL,
-    size_bytes INTEGER DEFAULT 0,
-    sha256 TEXT DEFAULT '',
-    kind TEXT DEFAULT 'cover',
-    created_at TEXT NOT NULL,
-    UNIQUE(date, filename)
-);
-
 CREATE TABLE IF NOT EXISTS draft_tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     article_date TEXT NOT NULL,
@@ -204,21 +192,6 @@ CREATE TABLE IF NOT EXISTS publish_records (
 );
 CREATE INDEX IF NOT EXISTS idx_publish_article_date ON publish_records(article_date);
 
-CREATE TABLE IF NOT EXISTS metrics (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    article_date TEXT NOT NULL,
-    recorded_date TEXT NOT NULL,
-    reads INTEGER DEFAULT 0,
-    likes INTEGER DEFAULT 0,
-    shares INTEGER DEFAULT 0,
-    comments INTEGER DEFAULT 0,
-    collections INTEGER DEFAULT 0,
-    notes TEXT DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_metrics_article_date ON metrics(article_date);
-
 CREATE TABLE IF NOT EXISTS task_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     date TEXT NOT NULL,
@@ -247,6 +220,14 @@ CREATE TABLE IF NOT EXISTS backups (
     created_at TEXT NOT NULL
 );
 """
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+        (table,),
+    ).fetchone()
+    return row is not None
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
@@ -295,6 +276,14 @@ def init_db() -> None:
               AND value IN ('AI Media 自媒体管理后台', 'AI Media · 公众号草稿中心', 'AI Media', '咨询管理后台系统')
             """,
             (ts,),
+        )
+        # Fix historical win_sync rows stuck in transient 'running' state
+        conn.execute(
+            """
+            UPDATE task_logs
+            SET status = 'completed', message = 'Windows 同步已完成'
+            WHERE stage = 'win_sync' AND status = 'running'
+            """
         )
 
 
@@ -520,6 +509,8 @@ def cleanup_old_data(retain_days: int | None = None, trigger: str = "scheduled")
             ("articles", "date"),
         )
         for table, col in table_date_cols:
+            if not _table_exists(conn, table):
+                continue
             cur = conn.execute(f"DELETE FROM {table} WHERE {col} != '' AND {col} < ?", (cutoff_date,))
             if cur.rowcount:
                 db_deleted[table] = cur.rowcount
@@ -646,7 +637,8 @@ def cleanup_pushed_article_media(date_str: str) -> dict[str, Any]:
         shutil.rmtree(inc_dir, ignore_errors=True)
 
     with get_conn() as conn:
-        conn.execute("DELETE FROM images WHERE date = ?", (date_str,))
+        if _table_exists(conn, "images"):
+            conn.execute("DELETE FROM images WHERE date = ?", (date_str,))
         conn.execute(
             "UPDATE articles SET cover_path = '', updated_at = ? WHERE date = ?",
             (now_iso(), date_str),
@@ -710,18 +702,25 @@ def delete_article_and_storage(
             or (pub_row["title"] if pub_row else "")
         )
 
-        deleted_images = conn.execute("DELETE FROM images WHERE date = ?", (date_str,)).rowcount or 0
+        deleted_images = (
+            (conn.execute("DELETE FROM images WHERE date = ?", (date_str,)).rowcount or 0)
+            if _table_exists(conn, "images")
+            else 0
+        )
         deleted_draft_tasks = conn.execute(
             "DELETE FROM draft_tasks WHERE article_date = ?", (date_str,)
         ).rowcount or 0
         deleted_publish_records = conn.execute(
             "DELETE FROM publish_records WHERE article_date = ?", (date_str,)
         ).rowcount or 0
-        deleted_metrics = conn.execute(
-            "DELETE FROM metrics WHERE article_date = ?", (date_str,)
-        ).rowcount or 0
+        deleted_metrics = (
+            (conn.execute("DELETE FROM metrics WHERE article_date = ?", (date_str,)).rowcount or 0)
+            if _table_exists(conn, "metrics")
+            else 0
+        )
         deleted_articles = conn.execute("DELETE FROM articles WHERE date = ?", (date_str,)).rowcount or 0
-        conn.execute("DELETE FROM topics WHERE date = ? AND status = 'produced'", (date_str,))
+        if _table_exists(conn, "topics"):
+            conn.execute("DELETE FROM topics WHERE date = ? AND status = 'produced'", (date_str,))
 
         existed = bool(
             art_row

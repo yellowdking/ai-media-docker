@@ -33,13 +33,34 @@ jobs:
           python -m compileall -q app tests
           ! grep -Eiq '(openai|anthropic|google-generativeai|google-genai|litellm)' requirements.txt
           ! grep -Eiq 'cgi-bin/message/mass|freepublish/submit' app/wechat.py
-          ! grep -rnE --exclude-dir=.git --exclude-dir=.github --exclude-dir=__pycache__ '(wx[0-9a-f]{16}|192\.168\.5\.|107\.172\.)' .
+          ! grep -rnE --exclude-dir=.git --exclude-dir=.github --exclude-dir=__pycache__ '(wx[0-9a-f]{16}|192\.168\.5\.|107\.172\.|43\.155\.)' .
 
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
       - name: Build Docker image
         run: docker build -t ai-media-server:ci .
+
+      - name: Docker smoke test (non-root container + /health)
+        run: |
+          TMP_DATA=$(mktemp -d)
+          chmod 777 "$TMP_DATA"
+          docker run -d --name ai-media-smoke -p 127.0.0.1:18088:8000 \
+            -v "$TMP_DATA:/data" \
+            -e ADMIN_PASSWORD=ci-smoke-pass \
+            -e SESSION_SECRET=ci-smoke-secret \
+            ai-media-server:ci
+          trap 'docker rm -f ai-media-smoke || true; rm -rf "$TMP_DATA"' EXIT
+          for i in $(seq 1 20); do
+            if python3 -c "import json,urllib.request; d=json.loads(urllib.request.urlopen('http://127.0.0.1:18088/health', timeout=2).read()); assert d['status']=='ok' and d['version']=='1.4.0' and d['publish_mode']=='draft_only'" 2>/dev/null; then
+              docker exec ai-media-smoke id | grep -q 'uid=10001'
+              echo "Docker non-root smoke test passed."
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs ai-media-smoke
+          exit 1
 
   publish-images:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'

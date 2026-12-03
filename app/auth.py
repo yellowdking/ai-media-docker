@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import time
 from collections import deque
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 try:
     from fastapi import HTTPException, Request
@@ -42,6 +44,7 @@ AUTH_EXEMPT_PREFIXES = ("/static/",)
 # Sliding-window login brute-force protection: max 10 failures per 5 minutes per IP
 LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 10
 LOGIN_RATE_LIMIT_WINDOW_SECONDS = 300
+MAX_TRACKED_IPS = 1024
 
 _CACHED_DOCKER_GATEWAY: str | None = None
 _LOGIN_FAILURES: dict[str, deque[float]] = {}
@@ -198,16 +201,102 @@ def is_request_authenticated(request: Request) -> bool:
     return False
 
 
+def _parse_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    clean = (raw or "").strip()
+    if not clean:
+        return None
+    try:
+        ip_obj = ipaddress.ip_address(clean)
+    except ValueError:
+        return None
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
+_TRUSTED_PROXY_V4 = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+)
+_TRUSTED_PROXY_V6 = (
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def _is_private_or_loopback_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        return any(ip_obj in net for net in _TRUSTED_PROXY_V4)
+    return any(ip_obj in net for net in _TRUSTED_PROXY_V6)
+
+
 def get_client_ip(request: Request) -> str:
+    peer_raw = (request.client.host if request.client else "").strip()
+    peer_ip = _parse_ip(peer_raw)
+    if peer_ip is None:
+        return peer_raw or "unknown"
+    # Trust forwarded headers ONLY when peer is a private/loopback reverse proxy (e.g. Docker NPM/Nginx)
+    if not _is_private_or_loopback_ip(peer_ip):
+        return str(peer_ip)
+
+    xri = (request.headers.get("x-real-ip") or "").strip()
+    xri_ip = _parse_ip(xri)
+    if xri_ip is not None:
+        return str(xri_ip)
+
     xff = (request.headers.get("x-forwarded-for") or "").strip()
     if xff:
-        first = xff.split(",", 1)[0].strip()
-        if first:
-            return first
-    xri = (request.headers.get("x-real-ip") or "").strip()
-    if xri:
-        return xri
-    return (request.client.host if request.client else "").strip() or "unknown"
+        valid_ips: list[tuple[str, ipaddress.IPv4Address | ipaddress.IPv6Address]] = []
+        for part in xff.split(","):
+            parsed = _parse_ip(part)
+            if parsed is not None:
+                valid_ips.append((str(parsed), parsed))
+        if valid_ips:
+            # Scan right-to-left to pick the rightmost non-private client IP (prevents left-side spoofing)
+            for ip_str, ip_obj in reversed(valid_ips):
+                if not _is_private_or_loopback_ip(ip_obj):
+                    return ip_str
+            return valid_ips[-1][0]
+
+    return str(peer_ip)
+
+
+def is_csrf_origin_valid(request: Request) -> bool:
+    """Validate Origin (or fallback Referer) host[:port] matches Host / X-Forwarded-Host."""
+    origin = (request.headers.get("origin") or "").strip()
+    referer = (request.headers.get("referer") or "").strip()
+    source_raw = origin or referer
+    if not source_raw:
+        return True
+    try:
+        parsed = urlparse(source_raw)
+    except Exception:
+        return False
+    src_scheme = (parsed.scheme or "").strip().lower()
+    src_netloc = (parsed.netloc or "").strip().lower()
+    if src_scheme not in ("http", "https") or not src_netloc:
+        return False
+
+    xfh_raw = (request.headers.get("x-forwarded-host") or "").strip()
+    xfh = xfh_raw.split(",", 1)[0].strip().lower() if xfh_raw else ""
+    host_hdr = (request.headers.get("host") or "").strip().lower()
+    target_host = xfh or host_hdr
+    if not target_host:
+        return False
+
+    def _strip_default_port(netloc: str, scheme: str) -> str:
+        if scheme == "https" and netloc.endswith(":443"):
+            return netloc[:-4]
+        if scheme == "http" and netloc.endswith(":80"):
+            return netloc[:-3]
+        return netloc
+
+    return _strip_default_port(src_netloc, src_scheme) == _strip_default_port(target_host, src_scheme)
 
 
 def _prune_ip_bucket(ip: str, now_ts: float) -> deque[float]:
@@ -222,8 +311,8 @@ def _prune_ip_bucket(ip: str, now_ts: float) -> deque[float]:
     return bucket
 
 
-def _evict_stale_rate_limit_entries(now_ts: float) -> None:
-    if len(_LOGIN_FAILURES) <= 512:
+def _evict_stale_rate_limit_entries(now_ts: float, *, force: bool = False) -> None:
+    if not force and len(_LOGIN_FAILURES) <= 512:
         return
     cutoff = now_ts - LOGIN_RATE_LIMIT_WINDOW_SECONDS
     for ip_key in list(_LOGIN_FAILURES.keys()):
@@ -249,9 +338,13 @@ def check_login_rate_limit(ip: str, now_ts: float | None = None) -> tuple[bool, 
 
 def record_login_failure(ip: str, now_ts: float | None = None) -> int:
     ts = time.monotonic() if now_ts is None else now_ts
-    _evict_stale_rate_limit_entries(ts)
+    _evict_stale_rate_limit_entries(ts, force=len(_LOGIN_FAILURES) >= MAX_TRACKED_IPS)
     bucket = _prune_ip_bucket(ip, ts)
+    while ip not in _LOGIN_FAILURES and len(_LOGIN_FAILURES) >= MAX_TRACKED_IPS:
+        oldest_ip = next(iter(_LOGIN_FAILURES))
+        _LOGIN_FAILURES.pop(oldest_ip, None)
     bucket.append(ts)
+    _LOGIN_FAILURES.pop(ip, None)
     _LOGIN_FAILURES[ip] = bucket
     return len(bucket)
 

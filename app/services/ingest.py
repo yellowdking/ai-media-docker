@@ -271,7 +271,7 @@ def ingest_article_from_incoming(date: str) -> dict[str, Any]:
                 state_data = json.loads(state_path.read_text(encoding="utf-8"))
                 stages = state_data.get("stages", {}) if isinstance(state_data, dict) else {}
                 for stage_name, stage_info in stages.items():
-                    if isinstance(stage_info, dict) and stage_info.get("status") not in (None, "pending"):
+                    if isinstance(stage_info, dict) and stage_info.get("status") not in (None, "pending", "running"):
                         stage_key = f"win_{stage_name}"
                         stage_status = str(stage_info.get("status"))
                         dup = conn.execute(
@@ -293,6 +293,25 @@ def ingest_article_from_incoming(date: str) -> dict[str, Any]:
                             message=str(msg),
                             details=stage_info.get("outputs") or {},
                         )
+                sync_done = conn.execute(
+                    """
+                    SELECT 1 FROM task_logs
+                    WHERE (date = ? OR date LIKE ?) AND stage = 'win_sync' AND status = 'completed'
+                    LIMIT 1
+                    """,
+                    (base_date, f"{base_date}-%"),
+                ).fetchone()
+                if not sync_done:
+                    sync_info = stages.get("sync") if isinstance(stages, dict) else None
+                    sync_details = sync_info.get("outputs") if isinstance(sync_info, dict) else {}
+                    add_task_log(
+                        conn,
+                        date_str=base_date,
+                        stage="win_sync",
+                        status="completed",
+                        message="Windows 同步已完成",
+                        details=sync_details if isinstance(sync_details, dict) else {},
+                    )
             except Exception as exc:
                 add_task_log(conn, date_str, "ingest", "warning", f"state.json 解析跳过: {exc}", level="WARN")
 

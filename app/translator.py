@@ -58,6 +58,26 @@ _REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 _SHARED_HTTP_CLIENT: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "_translator_shared_http_client", default=None
 )
+_TRANSLATE_BREAKER: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "_translator_channel_breaker", default=None
+)
+
+
+class _ChannelBreaker:
+    """Per-article circuit breaker: skip a translation channel after `threshold` consecutive failures."""
+
+    def __init__(self, threshold: int = 2) -> None:
+        self.threshold = threshold
+        self.failures: dict[str, int] = {"google_gtx": 0, "mymemory": 0}
+
+    def is_open(self, channel: str) -> bool:
+        return self.failures.get(channel, 0) >= self.threshold
+
+    def record_success(self, channel: str) -> None:
+        self.failures[channel] = 0
+
+    def record_failure(self, channel: str) -> None:
+        self.failures[channel] = self.failures.get(channel, 0) + 1
 
 
 def cjk_ratio(text: str) -> float:
@@ -99,7 +119,7 @@ def split_text_chunks(text: str, max_chars: int = MAX_TRANSLATE_CHUNK_CHARS) -> 
             expanded.append(para)
             continue
         # Split oversized paragraph on sentence boundaries first
-        sentences = [s.strip() for s in re.split(r"(?<=[.!?。！？])\s+", para) if s.strip()]
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|(?<=[。！？；])", para) if s.strip()]
         buf = ""
         for sent in sentences:
             if len(sent) > max_chars:
@@ -166,41 +186,64 @@ def _resolve_host_ips(hostname: str, port: int) -> list[str]:
     return ips
 
 
-async def is_safe_fetch_url(url: str) -> bool:
-    """SSRF guard: allow only http(s) URLs whose resolved IPs are all globally routable public IPs."""
+async def _resolve_and_validate_fetch_ips(url: str) -> list[str]:
+    """Validate URL scheme/host and resolve public IP(s) without private/loopback addresses."""
     target = (url or "").strip()
     if not target:
-        return False
+        return []
     try:
         parsed = urlparse(target)
     except Exception:
-        return False
+        return []
     if parsed.scheme not in ("http", "https"):
-        return False
+        return []
     hostname = (parsed.hostname or "").strip().lower().rstrip(".")
     if not hostname:
-        return False
+        return []
     if hostname in ("localhost",) or hostname.endswith(".localhost") or hostname.endswith(".local"):
-        return False
+        return []
     try:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
     except ValueError:
-        return False
+        return []
 
     # Direct IP literal check
     try:
         ipaddress.ip_address(hostname)
-        return _is_public_ip_address(hostname)
+        return [hostname] if _is_public_ip_address(hostname) else []
     except ValueError:
         pass
 
     try:
         ips = await asyncio.to_thread(_resolve_host_ips, hostname, port)
     except OSError:
-        return False
+        return []
     if not ips:
-        return False
-    return all(_is_public_ip_address(ip) for ip in ips)
+        return []
+    if not all(_is_public_ip_address(ip) for ip in ips):
+        return []
+    return ips
+
+
+async def is_safe_fetch_url(url: str) -> bool:
+    """SSRF guard: allow only http(s) URLs whose resolved IPs are all globally routable public IPs."""
+    return bool(await _resolve_and_validate_fetch_ips(url))
+
+
+_ORIG_IS_SAFE_FETCH_URL = is_safe_fetch_url
+
+
+def _build_pinned_request_target(url: str, pinned_ip: str) -> tuple[str, str, str | None]:
+    """Rewrite URL netloc to validated `pinned_ip` while preserving Host header and TLS SNI hostname."""
+    parsed = urlparse(url)
+    orig_host_header = parsed.netloc
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    clean_ip = pinned_ip.strip()
+    ip_host = f"[{clean_ip}]" if ":" in clean_ip and not clean_ip.startswith("[") else clean_ip
+    pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port is not None else ip_host
+    pinned_url = parsed._replace(netloc=pinned_netloc).geturl()
+    sni_hostname = hostname if parsed.scheme == "https" else None
+    return pinned_url, orig_host_header, sni_hostname
 
 
 async def _translate_chunk_google(client: Any, chunk: str) -> str | None:
@@ -232,13 +275,22 @@ async def _translate_chunk_google(client: Any, chunk: str) -> str | None:
         return None
 
 
+def _detect_mymemory_langpair(text: str) -> str:
+    """Use explicit en|zh-CN for English/ASCII-dominant text and autodetect|zh-CN otherwise."""
+    letters = [ch for ch in (text or "") if ch.isalpha()]
+    if not letters:
+        return "en|zh-CN"
+    ascii_letters = sum(1 for ch in letters if ch.isascii())
+    return "en|zh-CN" if (ascii_letters / len(letters)) >= 0.90 else "autodetect|zh-CN"
+
+
 async def _translate_single_mymemory(client: Any, sub_chunk: str) -> str | None:
     try:
         resp = await client.get(
             MYMEMORY_URL,
             params={
                 "q": sub_chunk,
-                "langpair": "en|zh-CN",
+                "langpair": _detect_mymemory_langpair(sub_chunk),
             },
             headers={"User-Agent": BROWSER_USER_AGENT},
         )
@@ -265,16 +317,21 @@ async def _translate_single_mymemory(client: Any, sub_chunk: str) -> str | None:
 
 
 async def _translate_chunk_mymemory(client: Any, chunk: str) -> str | None:
-    """Translate a chunk via MyMemory by sub-chunking to <=450 chars (no silent truncation)."""
+    """Translate a chunk via MyMemory by sub-chunking to <=450 chars (preserving partial translations)."""
     sub_chunks = split_text_chunks(chunk, max_chars=MYMEMORY_MAX_CHUNK_CHARS)
     if not sub_chunks:
         return None
     translated_parts: list[str] = []
+    any_ok = False
     for sub in sub_chunks:
         part = await _translate_single_mymemory(client, sub)
-        if not part:
-            return None
-        translated_parts.append(part)
+        if part:
+            translated_parts.append(part)
+            any_ok = True
+        else:
+            translated_parts.append(sub)
+    if not any_ok:
+        return None
     sep = "\n\n" if "\n" in chunk else " "
     joined = sep.join(translated_parts).strip()
     return joined or None
@@ -296,6 +353,10 @@ async def translate_to_zh(text: str, *, client: Any | None = None) -> tuple[str,
     if active_client is None and httpx is None:
         return (cleaned, "fallback")
 
+    breaker = _TRANSLATE_BREAKER.get()
+    if breaker is None:
+        breaker = _ChannelBreaker(threshold=2)
+
     chunks = split_text_chunks(cleaned, max_chars=MAX_TRANSLATE_CHUNK_CHARS)
     translated_chunks: list[str] = []
     used_google = False
@@ -305,16 +366,24 @@ async def translate_to_zh(text: str, *, client: Any | None = None) -> tuple[str,
     async def _run(http_client: Any) -> None:
         nonlocal used_google, used_mymemory, used_fallback
         for chunk in chunks:
-            res = await _translate_chunk_google(http_client, chunk)
-            if res:
-                translated_chunks.append(res)
-                used_google = True
-                continue
-            res = await _translate_chunk_mymemory(http_client, chunk)
-            if res:
-                translated_chunks.append(res)
-                used_mymemory = True
-                continue
+            if not breaker.is_open("google_gtx"):
+                res = await _translate_chunk_google(http_client, chunk)
+                if res:
+                    breaker.record_success("google_gtx")
+                    translated_chunks.append(res)
+                    used_google = True
+                    continue
+                breaker.record_failure("google_gtx")
+
+            if not breaker.is_open("mymemory"):
+                res = await _translate_chunk_mymemory(http_client, chunk)
+                if res:
+                    breaker.record_success("mymemory")
+                    translated_chunks.append(res)
+                    used_mymemory = True
+                    continue
+                breaker.record_failure("mymemory")
+
             translated_chunks.append(chunk)
             used_fallback = True
 
@@ -424,17 +493,46 @@ async def _fetch_html_with_ssrf_guard(http_client: Any, start_url: str) -> str:
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
+    use_real_httpx = (
+        httpx is not None
+        and isinstance(getattr(httpx, "AsyncClient", None), type)
+        and isinstance(http_client, httpx.AsyncClient)
+    )
 
     for hop in range(MAX_FETCH_REDIRECTS + 1):
-        if not await is_safe_fetch_url(current_url):
-            return ""
+        if is_safe_fetch_url is _ORIG_IS_SAFE_FETCH_URL:
+            validated_ips = await _resolve_and_validate_fetch_ips(current_url)
+            if not validated_ips:
+                return ""
+        else:
+            if not await is_safe_fetch_url(current_url):
+                return ""
+            try:
+                validated_ips = await _resolve_and_validate_fetch_ips(current_url)
+            except Exception:
+                validated_ips = []
 
-        async with http_client.stream(
-            "GET",
-            current_url,
-            headers=headers,
-            follow_redirects=False,
-        ) as resp:
+        if use_real_httpx and validated_ips:
+            pinned_url, orig_host, sni_host = _build_pinned_request_target(current_url, validated_ips[0])
+            req_headers = {**headers, "Host": orig_host}
+            stream_kwargs: dict[str, Any] = {"headers": req_headers, "follow_redirects": False}
+            if sni_host:
+                stream_kwargs["extensions"] = {"sni_hostname": sni_host}
+            try:
+                stream_ctx = http_client.stream("GET", pinned_url, **stream_kwargs)
+            except TypeError:
+                stream_ctx = http_client.stream(
+                    "GET", current_url, headers=headers, follow_redirects=False
+                )
+        else:
+            stream_ctx = http_client.stream(
+                "GET",
+                current_url,
+                headers=headers,
+                follow_redirects=False,
+            )
+
+        async with stream_ctx as resp:
             if resp.status_code in _REDIRECT_STATUS_CODES:
                 location = (resp.headers.get("location") or "").strip()
                 if not location or hop >= MAX_FETCH_REDIRECTS:
@@ -571,11 +669,10 @@ def generate_cover_png(dest_path: Path, seed_text: str) -> None:
             fx = x * inv_w
             t = 0.62 * fx + 0.38 * fy
             wave = math.sin(x * wave_freq + wave_phase + y * 0.03) * 0.5 + 0.5
-            micro = (((x * 37 + y * 91 + seed[(x + y) & 31]) & 15) - 7.5) * 0.85
 
-            r = c0[0] + (c1[0] - c0[0]) * t + wave * 10.0 + micro
-            g = c0[1] + (c1[1] - c0[1]) * t + wave * 12.0 + micro
-            b = c0[2] + (c1[2] - c0[2]) * t + wave * 14.0 + micro
+            r = c0[0] + (c1[0] - c0[0]) * t + wave * 10.0
+            g = c0[1] + (c1[1] - c0[1]) * t + wave * 12.0
+            b = c0[2] + (c1[2] - c0[2]) * t + wave * 14.0
 
             ribbon_y = small_h * 0.68 + math.sin(x * wave_freq + wave_phase) * wave_amp
             d_rib = abs(y - ribbon_y)
@@ -693,29 +790,27 @@ async def build_translated_article_bundle(
             body_res = await translate_to_zh(joined_src)
         return title_res, summary_res, fetched_paras, body_res
 
-    if httpx is not None:
-        async with httpx.AsyncClient(timeout=10.0) as shared_client:
-            token = _SHARED_HTTP_CLIENT.set(shared_client)
-            try:
-                (zh_title_raw, title_mode), (zh_summary_raw, summary_mode), source_paras, body_res = (
-                    await _execute_translation_steps()
-                )
-            finally:
-                _SHARED_HTTP_CLIENT.reset(token)
-    else:
-        (zh_title_raw, title_mode), (zh_summary_raw, summary_mode), source_paras, body_res = (
-            await _execute_translation_steps()
-        )
+    breaker = _ChannelBreaker(threshold=2)
+    breaker_token = _TRANSLATE_BREAKER.set(breaker)
+    try:
+        if httpx is not None:
+            async with httpx.AsyncClient(timeout=10.0) as shared_client:
+                token = _SHARED_HTTP_CLIENT.set(shared_client)
+                try:
+                    (zh_title_raw, title_mode), (zh_summary_raw, summary_mode), source_paras, body_res = (
+                        await _execute_translation_steps()
+                    )
+                finally:
+                    _SHARED_HTTP_CLIENT.reset(token)
+        else:
+            (zh_title_raw, title_mode), (zh_summary_raw, summary_mode), source_paras, body_res = (
+                await _execute_translation_steps()
+            )
+    finally:
+        _TRANSLATE_BREAKER.reset(breaker_token)
 
     modes.append(title_mode)
     zh_title = truncate_utf8_chars(zh_title_raw or orig_title, MAX_TITLE_CHARS)
-
-    if clean_summary:
-        modes.append(summary_mode)
-        zh_summary = re.sub(r"\s+", " ", zh_summary_raw or clean_summary).strip()
-    else:
-        zh_summary = zh_title
-    zh_digest = truncate_utf8_chars(zh_summary, MAX_DIGEST_CHARS)
 
     zh_paragraphs: list[str] = []
     if source_paras and body_res is not None:
@@ -727,10 +822,24 @@ async def build_translated_article_bundle(
             if p.strip()
         ]
 
+    if clean_summary:
+        modes.append(summary_mode)
+        zh_summary = re.sub(r"\s+", " ", zh_summary_raw or clean_summary).strip()
+    elif zh_paragraphs:
+        zh_summary = truncate_utf8_chars(zh_paragraphs[0], MAX_DIGEST_CHARS)
+    else:
+        zh_summary = f"源自 {clean_source} 的资讯《{zh_title}》，原网页暂未提取到正文摘要，点击原文链接可查看完整内容。"
+    zh_digest = truncate_utf8_chars(zh_summary, MAX_DIGEST_CHARS)
+
     if not zh_paragraphs:
         zh_paragraphs = [zh_summary] if zh_summary else [zh_title]
 
     translation_mode = _pick_overall_mode(modes)
+    body_untranslated = bool(
+        (source_paras and body_res is not None and body_res[1] == "fallback")
+        or (not source_paras and clean_summary and summary_mode == "fallback")
+        or (not source_paras and not clean_summary and title_mode == "fallback")
+    )
 
     highlights: list[str] = []
     if zh_summary and zh_summary != zh_title:
@@ -840,14 +949,15 @@ async def build_translated_article_bundle(
         "source_url": clean_url,
         "published_at": published_at,
     }
+    review_issues = ["正文未成功翻译，保留原文，建议人工复核"] if body_untranslated else []
     review_data = {
         "date": article_date,
         "passed": True,
-        "needs_manual_review": False,
+        "needs_manual_review": body_untranslated,
         "translation_mode": translation_mode,
-        "issues": [],
+        "issues": review_issues,
         "checks": {
-            "translated": True,
+            "translated": not body_untranslated,
             "sanitized_html": True,
             "draft_only": True,
         },

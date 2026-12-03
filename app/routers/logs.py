@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Query
@@ -11,14 +12,13 @@ from ..db import get_conn
 router = APIRouter(prefix="/api/logs", tags=["logs"])
 
 
-@router.get("")
-async def list_logs(
-    q: str | None = None,
-    stage: str | None = None,
-    status: str | None = None,
-    date: str | None = None,
-    limit: int = Query(default=120, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+def _list_logs_sync(
+    q: str | None,
+    stage: str | None,
+    status: str | None,
+    date: str | None,
+    limit: int,
+    offset: int,
 ) -> dict[str, Any]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -49,3 +49,15 @@ async def list_logs(
         ).fetchall()
     items = [dict(r) for r in rows]
     return {"items": items, "count": len(items), "total": total}
+
+
+@router.get("")
+async def list_logs(
+    q: str | None = None,
+    stage: str | None = None,
+    status: str | None = None,
+    date: str | None = None,
+    limit: int = Query(default=120, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    return await asyncio.to_thread(_list_logs_sync, q, stage, status, date, limit, offset)

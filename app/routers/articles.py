@@ -1,9 +1,12 @@
-"""Articles listing, preview, file serving, and deletion routes."""
+"""Articles listing, preview, online editing, file serving, and deletion routes."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+import re
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -16,22 +19,37 @@ from ..db import (
     format_bytes,
     get_conn,
     get_data_dir,
+    invalidate_disk_usage_cache,
+    now_iso,
     today_str,
 )
-from ..html_utils import sanitize_wechat_html
-from ..schemas import ArticleBatchDeleteRequest
+from ..html_utils import markdown_to_wechat_html, sanitize_wechat_html
+from ..schemas import ArticleBatchDeleteRequest, ArticleUpdateRequest
 from ..utils import DATE_RE, SAFE_FILENAME_RE, validate_date
 
 router = APIRouter(prefix="/api/articles", tags=["articles"])
 
 
-@router.get("")
-async def list_articles(
-    q: str | None = None,
-    status: str | None = None,
-    category: str | None = None,
-    limit: int = Query(default=100, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _list_articles_sync(
+    q: str | None,
+    status: str | None,
+    category: str | None,
+    limit: int,
+    offset: int,
 ) -> dict[str, Any]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -66,6 +84,17 @@ async def list_articles(
         d["cover_url"] = f"/api/articles/{d['date']}/files/cover.png" if d.get("cover_path") else ""
         items.append(d)
     return {"items": items, "count": len(items), "total": total}
+
+
+@router.get("")
+async def list_articles(
+    q: str | None = None,
+    status: str | None = None,
+    category: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    return await asyncio.to_thread(_list_articles_sync, q, status, category, limit, offset)
 
 
 def _batch_delete_articles_sync(payload: ArticleBatchDeleteRequest) -> dict[str, Any]:
@@ -148,9 +177,7 @@ async def delete_article(date: str) -> dict[str, Any]:
     return res
 
 
-@router.get("/{date}")
-async def get_article_detail(date: str) -> dict[str, Any]:
-    date_str = validate_date(date)
+def _build_article_detail_sync(date_str: str) -> dict[str, Any]:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM articles WHERE date = ?", (date_str,)).fetchone()
         if not row:
@@ -178,13 +205,133 @@ async def get_article_detail(date: str) -> dict[str, Any]:
     return item
 
 
+def _update_article_sync(date_str: str, payload: ArticleUpdateRequest) -> dict[str, Any]:
+    clean_title = (payload.title or "").strip()
+    if not clean_title or len(clean_title) > 120:
+        raise HTTPException(status_code=400, detail="文章标题长度需在 1~120 字之间")
+
+    clean_md = (payload.article_md or "").replace("\r\n", "\n").replace("\r", "\n").rstrip() + "\n"
+    if len(re.sub(r"\s+", "", clean_md)) < 20:
+        raise HTTPException(status_code=400, detail="正文内容至少需要 20 个非空白字符")
+
+    clean_subtitle = (payload.subtitle or "").strip()
+    clean_category = (payload.category or "").strip() or "AI新闻"
+    clean_author = (payload.author or "").strip() or "资讯后台管理系统"
+
+    article_html = sanitize_wechat_html(markdown_to_wechat_html(clean_md, title=clean_title))
+    if not article_html:
+        raise HTTPException(status_code=400, detail="正文排版转换结果为空")
+
+    word_count = len(re.sub(r"\s+", "", clean_md))
+    ts = now_iso()
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM articles WHERE date = ?", (date_str,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"未找到文章: {date_str}")
+
+        art_dir = get_data_dir() / "articles" / date_str
+        art_dir.mkdir(parents=True, exist_ok=True)
+        meta_path = art_dir / "metadata.json"
+        if meta_path.exists():
+            try:
+                metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(metadata, dict):
+                    metadata = {}
+            except Exception:
+                metadata = {}
+        else:
+            try:
+                metadata = json.loads(row["metadata_json"] or "{}")
+                if not isinstance(metadata, dict):
+                    metadata = {}
+            except Exception:
+                metadata = {}
+
+        metadata.setdefault("date", date_str)
+        metadata["title"] = clean_title
+        metadata["subtitle"] = clean_subtitle
+        metadata["category"] = clean_category
+        metadata["author"] = clean_author
+        metadata["publish_mode"] = "draft_only"
+        metadata["updated_at"] = ts
+
+        _atomic_write_text(art_dir / "article.md", clean_md)
+        _atomic_write_text(art_dir / "article.html", article_html)
+        _atomic_write_text(meta_path, json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
+
+        old_status = str(row["status"] or "ready")
+        if old_status in ("draft_uploaded", "draft_failed"):
+            new_status = "ready"
+        elif old_status == "published_manual":
+            new_status = "published_manual"
+        else:
+            new_status = old_status
+
+        conn.execute(
+            """
+            UPDATE articles
+            SET title = ?, subtitle = ?, category = ?, author = ?, publish_mode = 'draft_only',
+                status = ?, word_count = ?, html_path = ?, md_path = ?, metadata_json = ?, updated_at = ?
+            WHERE date = ?
+            """,
+            (
+                clean_title,
+                clean_subtitle,
+                clean_category,
+                clean_author,
+                new_status,
+                word_count,
+                f"articles/{date_str}/article.html",
+                f"articles/{date_str}/article.md",
+                json.dumps(metadata, ensure_ascii=False),
+                ts,
+                date_str,
+            ),
+        )
+        add_task_log(
+            conn,
+            date_str=date_str,
+            stage="article_edit",
+            status="completed",
+            message=f"在线编辑保存文章《{clean_title}》（{word_count} 字）",
+            details={
+                "date": date_str,
+                "title": clean_title,
+                "category": clean_category,
+                "word_count": word_count,
+                "status": new_status,
+            },
+        )
+
+    invalidate_disk_usage_cache()
+    return {"ok": True, "item": _build_article_detail_sync(date_str)}
+
+
+@router.get("/{date}")
+async def get_article_detail(date: str) -> dict[str, Any]:
+    date_str = validate_date(date)
+    return await asyncio.to_thread(_build_article_detail_sync, date_str)
+
+
+@router.put("/{date}")
+async def update_article(date: str, payload: ArticleUpdateRequest) -> dict[str, Any]:
+    date_str = validate_date(date)
+    return await asyncio.to_thread(_update_article_sync, date_str, payload)
+
+
+def _resolve_article_file_sync(date_str: str, filename: str) -> Path:
+    target = (get_data_dir() / "articles" / date_str / filename).resolve()
+    root = (get_data_dir() / "articles" / date_str).resolve()
+    if root not in target.parents or not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return target
+
+
 @router.get("/{date}/files/{filename}")
 async def get_article_file(date: str, filename: str) -> FileResponse:
     date_str = validate_date(date)
     if not SAFE_FILENAME_RE.match(filename):
         raise HTTPException(status_code=400, detail="非法文件名")
-    target = (get_data_dir() / "articles" / date_str / filename).resolve()
-    root = (get_data_dir() / "articles" / date_str).resolve()
-    if root not in target.parents or not target.exists() or not target.is_file():
-        raise HTTPException(status_code=404, detail="文件不存在")
+    target = await asyncio.to_thread(_resolve_article_file_sync, date_str, filename)
     return FileResponse(path=str(target))

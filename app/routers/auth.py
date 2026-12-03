@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 from typing import Any
 
@@ -27,6 +28,19 @@ from ..utils import is_wechat_configured
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
+def _log_auth_warning_sync(message: str, details: dict[str, Any]) -> None:
+    with get_conn() as conn:
+        add_task_log(
+            conn,
+            date_str=today_str(),
+            stage="auth",
+            status="warning",
+            level="WARN",
+            message=message,
+            details=details,
+        )
+
+
 @router.post("/login")
 async def auth_login(payload: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
     admin_user, admin_password = get_admin_credentials()
@@ -34,22 +48,17 @@ async def auth_login(payload: LoginRequest, request: Request, response: Response
         return {
             "ok": True,
             "username": admin_user,
-            "wechat_configured": is_wechat_configured(),
+            "wechat_configured": await asyncio.to_thread(is_wechat_configured),
         }
 
     client_ip = get_client_ip(request)
     allowed, retry_after = check_login_rate_limit(client_ip)
     if not allowed:
-        with get_conn() as conn:
-            add_task_log(
-                conn,
-                date_str=today_str(),
-                stage="auth",
-                status="warning",
-                level="WARN",
-                message=f"登录失败次数过多，已触发临时限流（IP: {client_ip}，{retry_after} 秒后重试）",
-                details={"ip": client_ip, "retry_after": retry_after},
-            )
+        await asyncio.to_thread(
+            _log_auth_warning_sync,
+            f"登录失败次数过多，已触发临时限流（IP: {client_ip}，{retry_after} 秒后重试）",
+            {"ip": client_ip, "retry_after": retry_after},
+        )
         raise HTTPException(
             status_code=429,
             detail=f"登录尝试过于频繁，请 {retry_after} 秒后再试",
@@ -60,16 +69,11 @@ async def auth_login(payload: LoginRequest, request: Request, response: Response
     pwd_ok = secrets.compare_digest(payload.password, admin_password)
     if not (user_ok and pwd_ok):
         fail_count = record_login_failure(client_ip)
-        with get_conn() as conn:
-            add_task_log(
-                conn,
-                date_str=today_str(),
-                stage="auth",
-                status="warning",
-                level="WARN",
-                message=f"后台登录校验失败（IP: {client_ip}，5 分钟内第 {fail_count} 次）",
-                details={"ip": client_ip, "failures": fail_count},
-            )
+        await asyncio.to_thread(
+            _log_auth_warning_sync,
+            f"后台登录校验失败（IP: {client_ip}，5 分钟内第 {fail_count} 次）",
+            {"ip": client_ip, "failures": fail_count},
+        )
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 
     clear_login_failures(client_ip)
@@ -87,7 +91,7 @@ async def auth_login(payload: LoginRequest, request: Request, response: Response
     return {
         "ok": True,
         "username": admin_user,
-        "wechat_configured": is_wechat_configured(),
+        "wechat_configured": await asyncio.to_thread(is_wechat_configured),
     }
 
 
@@ -108,9 +112,10 @@ async def auth_me(request: Request) -> dict[str, Any]:
     admin_user, admin_password = get_admin_credentials()
     auth_enabled = bool(admin_password)
     authenticated = is_request_authenticated(request)
+    wechat_cfg = await asyncio.to_thread(is_wechat_configured) if authenticated else False
     return {
         "authenticated": authenticated,
         "auth_enabled": auth_enabled,
         "username": admin_user if authenticated else "",
-        "wechat_configured": is_wechat_configured() if authenticated else False,
+        "wechat_configured": wechat_cfg,
     }

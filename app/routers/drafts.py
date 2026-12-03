@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -17,8 +18,7 @@ from ..services.drafts import (
 router = APIRouter(prefix="/api/wechat", tags=["drafts"])
 
 
-@router.get("/drafts")
-async def list_draft_tasks() -> dict[str, Any]:
+def _list_draft_tasks_sync() -> dict[str, Any]:
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM draft_tasks ORDER BY id DESC LIMIT 100").fetchall()
         cfg = get_settings_dict(conn)
@@ -33,14 +33,24 @@ async def list_draft_tasks() -> dict[str, Any]:
     }
 
 
-@router.post("/draft/retry/{task_id}")
-async def retry_draft_upload(task_id: int) -> dict[str, Any]:
+def _get_draft_task_article_date_sync(task_id: int) -> str:
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM draft_tasks WHERE id = ?", (task_id,)).fetchone()
+        row = conn.execute("SELECT article_date FROM draft_tasks WHERE id = ?", (task_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="草稿任务不存在")
+        return str(row["article_date"])
+
+
+@router.get("/drafts")
+async def list_draft_tasks() -> dict[str, Any]:
+    return await asyncio.to_thread(_list_draft_tasks_sync)
+
+
+@router.post("/draft/retry/{task_id}")
+async def retry_draft_upload(task_id: int) -> dict[str, Any]:
+    article_date = await asyncio.to_thread(_get_draft_task_article_date_sync, task_id)
     return await execute_draft_upload(
-        row["article_date"], retry_task_id=task_id, simulate_failure=False, trigger="manual_retry"
+        article_date, retry_task_id=task_id, simulate_failure=False, trigger="manual_retry"
     )
 
 

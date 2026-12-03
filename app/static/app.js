@@ -1,28 +1,37 @@
 'use strict';
 
 const TAB_TITLES = {
-  news: '1. 资讯管理',
-  articles: '2. 文章管理',
-  publish: '3. 发布记录',
-  settings: '4. 系统配置'
+  news: '资讯管理',
+  articles: '文章管理',
+  publish: '发布记录',
+  settings: '系统配置'
 };
 
 const DEFAULT_SITE_NAME = '资讯后台管理系统';
 
 const STAGE_LABELS = {
-  win_collect: 'Windows 采集',
-  win_produce: 'Windows 生产',
-  win_sync: 'Windows 同步',
-  ingest: 'Debian 入库',
-  news_publish: '资讯翻译推送',
-  wechat_draft: '微信草稿推送',
-  draft_retry: '草稿自动重试',
-  publish_record: '人工发布确认',
+  win_collect: '资讯采集',
+  win_produce: '内容生产',
+  win_sync: '数据同步',
+  ingest: '文章入库',
+  news_publish: '资讯推送',
+  wechat_draft: '草稿推送',
+  draft_retry: '草稿重试',
+  publish_record: '发布确认',
+  article_edit: '文章编辑',
   cleanup: '空间清理',
   backup: '数据库备份',
   settings: '系统配置',
-  auth: '身份认证'
+  auth: '登录认证'
 };
+
+const ARTICLE_CATEGORIES = [
+  'AI新闻',
+  'AI工具',
+  'AI深度分析',
+  'AI实操教程',
+  '安全预警'
+];
 
 const PAGE_LIMIT = 50;
 
@@ -43,6 +52,7 @@ let authState = {
 let modalArticle = null;
 let modalViewMode = 'html';
 let pendingPublishRecordId = null;
+let statusPollTimer = null;
 
 // ---------- Utilities ----------
 function esc(s) {
@@ -123,7 +133,7 @@ function statusBadge(st) {
     published_manual: ['已人工发布', 'badge-green'],
     success: ['成功', 'badge-green'],
     failed: ['失败', 'badge-red'],
-    queued: ['自动重试排队中', 'badge-yellow'],
+    queued: ['待重试', 'badge-yellow'],
     draft_ready: ['草稿箱待发布', 'badge-blue'],
     manual_published: ['已人工发布', 'badge-green'],
     completed: ['已完成', 'badge-green'],
@@ -333,7 +343,7 @@ document.getElementById('login-form').addEventListener('submit', async (ev) => {
     errEl.classList.remove('hidden');
   } finally {
     btn.disabled = false;
-    btn.textContent = '登录后台';
+    btn.textContent = '登录';
   }
 });
 
@@ -346,14 +356,14 @@ document.getElementById('onboarding-form').addEventListener('submit', async (ev)
   const realMode = document.getElementById('ob-real-mode').checked;
 
   if (!appid || !secret) {
-    errEl.textContent = '请完整填写微信 AppID 和 AppSecret（或点击左下角稍后填写）';
+    errEl.textContent = '请填写 AppID 和 AppSecret';
     errEl.classList.remove('hidden');
     return;
   }
 
   errEl.classList.add('hidden');
   btn.disabled = true;
-  btn.textContent = '正在保存...';
+  btn.textContent = '保存中...';
 
   try {
     const cfg = await api('/api/config', {
@@ -366,7 +376,7 @@ document.getElementById('onboarding-form').addEventListener('submit', async (ev)
     });
     authState.wechat_configured = Boolean(cfg.wechat_configured ?? true);
     document.getElementById('ob-secret').value = '';
-    toast('微信推送配置已保存，已进入管理后台', 'success');
+    toast('配置已保存', 'success');
     await enterMainApp(cfg);
   } catch (e) {
     if (e && e.isAuth) return;
@@ -374,7 +384,7 @@ document.getElementById('onboarding-form').addEventListener('submit', async (ev)
     errEl.classList.remove('hidden');
   } finally {
     btn.disabled = false;
-    btn.textContent = '保存并进入后台';
+    btn.textContent = '保存';
   }
 });
 
@@ -389,9 +399,9 @@ async function logout() {
   authState.authenticated = false;
   if (authState.auth_enabled) {
     showLoginScreen('');
-    toast('已安全退出登录', 'info');
+    toast('已退出', 'info');
   } else {
-    toast('当前未启用密码校验（ADMIN_PASSWORD 未设置）', 'info');
+    toast('未启用密码校验', 'info');
   }
 }
 
@@ -434,13 +444,6 @@ async function refreshHealthBar() {
 
     const diskHuman = h.disk_usage_human || (h.disk_usage_bytes != null ? formatBytes(h.disk_usage_bytes) : '--');
     document.getElementById('disk-pill').textContent = `磁盘 ${diskHuman}`;
-
-    const walInfo = document.getElementById('sidebar-wal-info');
-    if (walInfo) {
-      const mode = h.sqlite ? String(h.sqlite.journal_mode || 'wal').toUpperCase() : 'WAL';
-      const retain = Number(h.data_retain_days || 7);
-      walInfo.textContent = `SQLite: ${mode} · 保留 ${retain} 天`;
-    }
 
     const retryBadge = document.getElementById('nav-retry-badge');
     if (retryBadge) {
@@ -488,7 +491,26 @@ async function refreshCurrentTab({ prefetchedConfig = null } = {}) {
   }
 }
 
+function startStatusPolling() {
+  if (statusPollTimer) clearInterval(statusPollTimer);
+  statusPollTimer = setInterval(() => {
+    if (document.visibilityState === 'visible' && authState.authenticated) {
+      refreshHealthBar();
+      refreshLogAlertDot();
+    }
+  }, 60000);
+}
+
 // ---------- Tab 1: 资讯管理 ----------
+function getCurrentNewsFilters() {
+  return {
+    q: document.getElementById('news-q').value.trim(),
+    status: document.getElementById('news-status').value,
+    category: document.getElementById('news-category').value,
+    date: document.getElementById('news-date').value
+  };
+}
+
 function resetNewsFilters() {
   document.getElementById('news-q').value = '';
   document.getElementById('news-status').value = '';
@@ -507,14 +529,58 @@ function changeNewsPage(delta) {
   });
 }
 
+function getSelectedNewsIds() {
+  return Array.from(document.querySelectorAll('.news-row-check:checked'))
+    .map(el => el.value)
+    .filter(Boolean);
+}
+
+function syncNewsSelectionUI() {
+  const allChecks = Array.from(document.querySelectorAll('.news-row-check'));
+  const checkedCount = allChecks.filter(el => el.checked).length;
+  const total = allChecks.length;
+  const allChecked = total > 0 && checkedCount === total;
+  const indeterminate = checkedCount > 0 && checkedCount < total;
+
+  for (const id of ['news-select-all', 'news-thead-select-all']) {
+    const box = document.getElementById(id);
+    if (box) {
+      box.checked = allChecked;
+      box.indeterminate = indeterminate;
+      box.disabled = total === 0;
+    }
+  }
+
+  const ignoreBtn = document.getElementById('btn-news-batch-ignore');
+  if (ignoreBtn) {
+    ignoreBtn.disabled = checkedCount === 0;
+    ignoreBtn.textContent = checkedCount > 0 ? `批量忽略 (${checkedCount})` : '批量忽略';
+  }
+
+  const deleteBtn = document.getElementById('btn-news-batch-delete');
+  if (deleteBtn) {
+    deleteBtn.disabled = checkedCount === 0;
+    deleteBtn.textContent = checkedCount > 0 ? `批量删除 (${checkedCount})` : '批量删除';
+  }
+
+  const clearAllBtn = document.getElementById('btn-news-clear-all');
+  if (clearAllBtn) {
+    clearAllBtn.disabled = total === 0 && pagination.news.total === 0;
+  }
+}
+
+function toggleSelectAllNews(checked) {
+  document.querySelectorAll('.news-row-check').forEach(el => {
+    el.checked = Boolean(checked);
+  });
+  syncNewsSelectionUI();
+}
+
 async function loadNews(resetPage = false) {
   const st = pagination.news;
   if (resetPage) st.offset = 0;
 
-  const q = document.getElementById('news-q').value.trim();
-  const status = document.getElementById('news-status').value;
-  const category = document.getElementById('news-category').value;
-  const date = document.getElementById('news-date').value;
+  const { q, status, category, date } = getCurrentNewsFilters();
 
   const params = new URLSearchParams();
   if (q) params.set('q', q);
@@ -539,7 +605,8 @@ async function loadNews(resetPage = false) {
 
   const tb = document.getElementById('news-tbody');
   if (!items.length) {
-    tb.innerHTML = '<tr><td colspan="6" class="empty">暂无符合条件的资讯数据</td></tr>';
+    tb.innerHTML = '<tr><td colspan="7" class="empty">暂无符合条件的资讯数据</td></tr>';
+    syncNewsSelectionUI();
     return;
   }
 
@@ -549,6 +616,9 @@ async function loadNews(resetPage = false) {
     const toggleLabel = isIgnored ? '恢复待选' : '忽略';
     return `
       <tr>
+        <td class="col-check">
+          <input type="checkbox" class="row-check news-row-check" value="${esc(n.id)}" aria-label="选择资讯" onchange="syncNewsSelectionUI()" />
+        </td>
         <td class="nowrap num">${esc(n.date)}</td>
         <td class="title-cell">
           <a href="${esc(safeUrl(n.url))}" target="_blank" rel="noopener noreferrer"><strong>${esc(n.title)}</strong></a>
@@ -562,7 +632,7 @@ async function loadNews(resetPage = false) {
         <td>${statusBadge(n.status)}</td>
         <td class="nowrap">
           <div class="row-actions">
-            <button type="button" class="btn btn-sm btn-primary" data-id="${esc(n.id)}" title="自动翻译为中文并推送至微信草稿箱" onclick="publishNewsItem(this.dataset.id, this)">一键翻译推送</button>
+            <button type="button" class="btn btn-sm btn-primary" data-id="${esc(n.id)}" onclick="publishNewsItem(this.dataset.id, this)">一键翻译推送</button>
             <button type="button" class="btn btn-sm" data-id="${esc(n.id)}" data-next="${esc(toggleStatus)}" onclick="setNewsStatus(this.dataset.id, this.dataset.next)">${toggleLabel}</button>
             <button type="button" class="btn btn-sm btn-danger-ghost" data-id="${esc(n.id)}" onclick="deleteNewsItem(this.dataset.id)">删除</button>
           </div>
@@ -570,6 +640,7 @@ async function loadNews(resetPage = false) {
       </tr>
     `;
   }).join('');
+  syncNewsSelectionUI();
 }
 
 async function publishNewsItem(id, btnEl) {
@@ -577,7 +648,7 @@ async function publishNewsItem(id, btnEl) {
   if (btnEl) {
     if (btnEl.disabled) return;
     btnEl.disabled = true;
-    btnEl.textContent = '翻译推送中...';
+    btnEl.textContent = '推送中...';
   }
   try {
     const res = await api(`/api/news/${encodeURIComponent(id)}/publish`, {
@@ -585,16 +656,16 @@ async function publishNewsItem(id, btnEl) {
     });
     if (res.ok) {
       const titleText = res.title ? `：《${res.title}》` : '';
-      toast(`已翻译并推送草稿${titleText}`, 'success');
+      toast(`已推送草稿${titleText}`, 'success');
     } else {
-      const errMsg = res.message || res.detail || '翻译推送失败';
+      const errMsg = res.message || res.detail || '推送失败';
       const titlePrefix = (res.title && !String(errMsg).includes(res.title)) ? `《${res.title}》 ` : '';
       toast(`${titlePrefix}${errMsg}`, 'error');
     }
     await refreshWorkspaceAfterChange();
   } catch (e) {
     if (e && e.isAuth) return;
-    toast('一键翻译推送失败：' + (e.message || '请求异常'), 'error');
+    toast('推送失败：' + (e.message || '请求异常'), 'error');
   } finally {
     if (btnEl && btnEl.isConnected) {
       btnEl.disabled = false;
@@ -609,7 +680,7 @@ async function setNewsStatus(id, status) {
       method: 'PATCH',
       body: JSON.stringify({ status })
     });
-    toast(status === 'ignored' ? '已标记为忽略' : '已恢复为待选', 'success');
+    toast(status === 'ignored' ? '已忽略' : '已恢复待选', 'success');
     await loadNews(false);
   } catch (e) {
     if (e && e.isAuth) return;
@@ -618,14 +689,91 @@ async function setNewsStatus(id, status) {
 }
 
 async function deleteNewsItem(id) {
-  if (!confirm('确认删除这条资讯记录吗？删除后无法恢复。')) return;
+  if (!confirm('确认删除这条资讯吗？')) return;
   try {
     await api(`/api/news/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    toast('资讯已删除', 'success');
+    toast('已删除', 'success');
     await loadNews(false);
   } catch (e) {
     if (e && e.isAuth) return;
     toast('删除失败：' + e.message, 'error');
+  }
+}
+
+async function batchIgnoreNews() {
+  const ids = getSelectedNewsIds();
+  if (!ids.length) return;
+  const btn = document.getElementById('btn-news-batch-ignore');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '处理中...';
+  }
+  try {
+    const res = await api('/api/news/batch', {
+      method: 'POST',
+      body: JSON.stringify({ ids, action: 'ignore', all: false })
+    });
+    toast(`已忽略 ${Number(res.affected ?? ids.length)} 条资讯`, 'success');
+    await refreshWorkspaceAfterChange();
+  } catch (e) {
+    if (e && e.isAuth) return;
+    toast('批量忽略失败：' + e.message, 'error');
+    syncNewsSelectionUI();
+  }
+}
+
+async function batchDeleteNews() {
+  const ids = getSelectedNewsIds();
+  if (!ids.length) return;
+  if (!confirm(`确认删除选中的 ${ids.length} 条资讯吗？`)) return;
+  const btn = document.getElementById('btn-news-batch-delete');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '删除中...';
+  }
+  try {
+    const res = await api('/api/news/batch', {
+      method: 'POST',
+      body: JSON.stringify({ ids, action: 'delete', all: false })
+    });
+    toast(`已删除 ${Number(res.affected ?? ids.length)} 条资讯`, 'success');
+    await refreshWorkspaceAfterChange();
+  } catch (e) {
+    if (e && e.isAuth) return;
+    toast('批量删除失败：' + e.message, 'error');
+    syncNewsSelectionUI();
+  }
+}
+
+async function clearAllNews() {
+  if (!confirm('确认清空当前筛选结果下的所有资讯吗？')) return;
+  const btn = document.getElementById('btn-news-clear-all');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '清空中...';
+  }
+  try {
+    const filters = getCurrentNewsFilters();
+    const res = await api('/api/news/batch', {
+      method: 'POST',
+      body: JSON.stringify({
+        ids: [],
+        action: 'delete',
+        all: true,
+        status: filters.status,
+        category: filters.category,
+        date: filters.date,
+        q: filters.q
+      })
+    });
+    toast(`已清空 ${Number(res.affected ?? 0)} 条资讯`, 'success');
+    await refreshWorkspaceAfterChange();
+  } catch (e) {
+    if (e && e.isAuth) return;
+    toast('清空资讯失败：' + e.message, 'error');
+  } finally {
+    if (btn) btn.textContent = '清空';
+    syncNewsSelectionUI();
   }
 }
 
@@ -718,7 +866,7 @@ async function loadArticles(resetPage = false) {
 
   const tb = document.getElementById('articles-tbody');
   if (!items.length) {
-    tb.innerHTML = '<tr><td colspan="8" class="empty">暂无符合条件的已入库文章</td></tr>';
+    tb.innerHTML = '<tr><td colspan="8" class="empty">暂无符合条件的文章</td></tr>';
     syncArticleSelectionUI();
     return;
   }
@@ -727,7 +875,6 @@ async function loadArticles(resetPage = false) {
     const coverCleared = !a.cover_path;
     const canPush = (a.status === 'draft_failed' || a.status === 'ready');
     const pushBtnLabel = a.status === 'draft_failed' ? '重试推草稿' : '推送草稿';
-    const pushBtnTitle = a.status === 'ready' ? '推送文章到微信草稿箱' : '重新推送失败的文章到微信草稿箱';
     return `
       <tr>
         <td class="col-check">
@@ -754,14 +901,15 @@ async function loadArticles(resetPage = false) {
         <td>
           <div class="status-stack">
             ${statusBadge(a.status)}
-            ${coverCleared ? '<span class="badge badge-outline" title="推送草稿成功后已自动清理本地封面图释放磁盘空间">已清图</span>' : ''}
+            ${coverCleared ? '<span class="badge badge-outline">已清图</span>' : ''}
           </div>
         </td>
         <td class="nowrap">
           <div class="row-actions">
-            <button type="button" class="btn btn-sm" data-date="${esc(a.date)}" onclick="openArticleModal(this.dataset.date)">查看正文</button>
+            <button type="button" class="btn btn-sm" data-date="${esc(a.date)}" onclick="openArticleModal(this.dataset.date, 'html')">预览</button>
+            <button type="button" class="btn btn-sm" data-date="${esc(a.date)}" onclick="openArticleModal(this.dataset.date, 'edit')">编辑</button>
             ${canPush
-              ? `<button type="button" class="btn btn-sm btn-primary" data-date="${esc(a.date)}" title="${esc(pushBtnTitle)}" onclick="pushDraftFromArticles(this.dataset.date, this)">${pushBtnLabel}</button>`
+              ? `<button type="button" class="btn btn-sm btn-primary" data-date="${esc(a.date)}" onclick="pushDraftFromArticles(this.dataset.date, this)">${pushBtnLabel}</button>`
               : ''}
             <button type="button" class="btn btn-sm btn-danger-ghost" data-date="${esc(a.date)}" data-title="${esc(a.title || a.date)}" onclick="deleteArticleItem(this.dataset.date, this.dataset.title, this)">删除</button>
           </div>
@@ -774,10 +922,7 @@ async function loadArticles(resetPage = false) {
 
 async function deleteArticleItem(dateStr, title, btnEl) {
   if (!dateStr) return;
-  const ok = confirm(
-    `确认永久删除文章「${title || dateStr}」（${dateStr}）吗？\n\n此操作将永久删除该文章记录、本地图片与存储缓存，以及关联的发布/草稿记录，且无法恢复。`
-  );
-  if (!ok) return;
+  if (!confirm(`确认删除文章「${title || dateStr}」吗？`)) return;
   if (btnEl) {
     btnEl.disabled = true;
     btnEl.textContent = '删除中...';
@@ -785,8 +930,7 @@ async function deleteArticleItem(dateStr, title, btnEl) {
   try {
     const res = await api(`/api/articles/${encodeURIComponent(dateStr)}`, { method: 'DELETE' });
     const freed = res.freed_human || formatBytes(res.freed_bytes || 0);
-    const files = Number(res.removed_files || 0);
-    toast(`已删除文章，清理文件 ${files} 个，释放空间 ${freed}`, 'success');
+    toast(`已删除文章，释放 ${freed}`, 'success');
     if (modalArticle && modalArticle.date === dateStr) closeArticleModal();
     await refreshWorkspaceAfterChange();
   } catch (e) {
@@ -802,10 +946,7 @@ async function deleteArticleItem(dateStr, title, btnEl) {
 async function batchDeleteArticles() {
   const dates = getSelectedArticleDates();
   if (!dates.length) return;
-  const ok = confirm(
-    `确认批量清理选中的 ${dates.length} 篇文章吗？\n\n此操作将永久删除所选文章记录、本地图片与存储缓存，以及关联的发布/草稿记录，且无法恢复。`
-  );
-  if (!ok) return;
+  if (!confirm(`确认清理选中的 ${dates.length} 篇文章吗？`)) return;
   const btn = document.getElementById('btn-articles-batch-delete');
   if (btn) {
     btn.disabled = true;
@@ -818,22 +959,18 @@ async function batchDeleteArticles() {
     });
     const count = Number(res.deleted_count ?? dates.length);
     const freed = res.freed_human || formatBytes(res.freed_bytes || 0);
-    const files = Number(res.removed_files || 0);
-    toast(`已批量清理 ${count} 篇文章，清理文件 ${files} 个，释放空间 ${freed}`, 'success');
+    toast(`已清理 ${count} 篇文章，释放 ${freed}`, 'success');
     if (modalArticle && dates.includes(modalArticle.date)) closeArticleModal();
     await refreshWorkspaceAfterChange();
   } catch (e) {
     if (e && e.isAuth) return;
-    toast('批量清理文章失败：' + e.message, 'error');
+    toast('批量清理失败：' + e.message, 'error');
     syncArticleSelectionUI();
   }
 }
 
 async function clearAllArticles() {
-  const ok = confirm(
-    '确认清空全部文章与缓存吗？\n\n此操作将永久删除所有文章记录、全部本地图片与存储缓存，以及关联的发布/草稿记录，且无法恢复！'
-  );
-  if (!ok) return;
+  if (!confirm('确认清空全部文章吗？')) return;
   const btn = document.getElementById('btn-articles-clear-all');
   if (btn) {
     btn.disabled = true;
@@ -846,15 +983,14 @@ async function clearAllArticles() {
     });
     const count = Number(res.deleted_count ?? 0);
     const freed = res.freed_human || formatBytes(res.freed_bytes || 0);
-    const files = Number(res.removed_files || 0);
-    toast(`已清空 ${count} 篇文章，清理文件 ${files} 个，释放空间 ${freed}`, 'success');
+    toast(`已清空 ${count} 篇文章，释放 ${freed}`, 'success');
     closeArticleModal();
     await refreshWorkspaceAfterChange();
   } catch (e) {
     if (e && e.isAuth) return;
     toast('清空文章失败：' + e.message, 'error');
   } finally {
-    if (btn) btn.textContent = '清空文章与缓存';
+    if (btn) btn.textContent = '清空';
     syncArticleSelectionUI();
   }
 }
@@ -870,7 +1006,7 @@ async function pushDraftFromArticles(dateStr, btnEl) {
       method: 'POST',
       body: JSON.stringify({ simulate_failure: false })
     });
-    toast(res.message || (res.ok ? '已成功推送至公众号草稿箱' : '推送草稿失败'), res.ok ? 'success' : 'error');
+    toast(res.message || (res.ok ? '已推送草稿' : '推送草稿失败'), res.ok ? 'success' : 'error');
     await refreshWorkspaceAfterChange();
   } catch (e) {
     if (e && e.isAuth) return;
@@ -882,18 +1018,18 @@ async function pushDraftFromArticles(dateStr, btnEl) {
   }
 }
 
-// Article Preview Modal
-async function openArticleModal(dateStr) {
+// Article Preview & Edit Modal
+async function openArticleModal(dateStr, initialMode = 'html') {
   try {
     const a = await api(`/api/articles/${encodeURIComponent(dateStr)}`);
     modalArticle = a;
-    modalViewMode = 'html';
+    modalViewMode = ['html', 'edit', 'md', 'meta'].includes(initialMode) ? initialMode : 'html';
     document.getElementById('article-modal-title').textContent = `${a.date} · ${a.title}`;
     renderArticleModalBody();
     document.getElementById('article-modal').classList.add('open');
   } catch (e) {
     if (e && e.isAuth) return;
-    toast('加载正文失败：' + e.message, 'error');
+    toast('加载文章失败：' + e.message, 'error');
   }
 }
 
@@ -917,7 +1053,45 @@ function renderArticleModalBody() {
   const issues = (a.review && Array.isArray(a.review.issues)) ? a.review.issues : [];
 
   let bodyPanel = '';
-  if (modalViewMode === 'md') {
+  if (modalViewMode === 'edit') {
+    const currentCategory = String(a.category || 'AI新闻');
+    const categories = ARTICLE_CATEGORIES.includes(currentCategory)
+      ? ARTICLE_CATEGORIES
+      : [currentCategory, ...ARTICLE_CATEGORIES];
+    const categoryOptions = categories
+      .map(cat => `<option value="${esc(cat)}"${cat === currentCategory ? ' selected' : ''}>${esc(cat)}</option>`)
+      .join('');
+    bodyPanel = `
+      <form class="edit-form" onsubmit="return false;">
+        <div class="edit-form-grid">
+          <div class="field">
+            <label for="edit-art-title">标题</label>
+            <input type="text" id="edit-art-title" value="${esc(a.title || '')}" placeholder="请输入文章标题" />
+          </div>
+          <div class="field">
+            <label for="edit-art-subtitle">副标题</label>
+            <input type="text" id="edit-art-subtitle" value="${esc(a.subtitle || '')}" placeholder="请输入副标题" />
+          </div>
+          <div class="field">
+            <label for="edit-art-category">分类</label>
+            <select id="edit-art-category">${categoryOptions}</select>
+          </div>
+          <div class="field">
+            <label for="edit-art-author">作者</label>
+            <input type="text" id="edit-art-author" value="${esc(a.author || DEFAULT_SITE_NAME)}" placeholder="请输入作者" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="edit-art-md">正文</label>
+          <textarea id="edit-art-md" class="edit-md-textarea" placeholder="请输入 Markdown 正文">${esc(a.article_md || '')}</textarea>
+        </div>
+        <div class="edit-actions">
+          <button type="button" class="btn btn-primary" id="btn-save-article-edit" onclick="saveArticleEdit(false)">保存修改</button>
+          <button type="button" class="btn btn-success" id="btn-save-push-article" onclick="saveArticleEdit(true)">保存并推草稿</button>
+        </div>
+      </form>
+    `;
+  } else if (modalViewMode === 'md') {
     bodyPanel = `<pre class="md-source">${esc(a.article_md || '暂无 Markdown 原文')}</pre>`;
   } else if (modalViewMode === 'meta') {
     const checkHtml = Object.keys(checks).length
@@ -956,33 +1130,157 @@ function renderArticleModalBody() {
     <div class="preview-meta">
       ${categoryBadge(a.category)}
       ${statusBadge(a.status)}
-      ${coverCleared ? '<span class="badge badge-outline">已清图（推送后自动释放空间）</span>' : ''}
+      ${coverCleared ? '<span class="badge badge-outline">已清图</span>' : ''}
       <span>作者：${esc(a.author || DEFAULT_SITE_NAME)}</span>
       <span>字数：${Number(a.word_count || 0)}</span>
       <span>来源：${sources.length}</span>
     </div>
     <div class="sub-tabs">
-      <button type="button" class="btn btn-sm sub-tab ${modalViewMode === 'html' ? 'active' : ''}" onclick="switchModalView('html')">公众号排版预览</button>
-      <button type="button" class="btn btn-sm sub-tab ${modalViewMode === 'md' ? 'active' : ''}" onclick="switchModalView('md')">Markdown 原文</button>
+      <button type="button" class="btn btn-sm sub-tab ${modalViewMode === 'html' ? 'active' : ''}" onclick="switchModalView('html')">排版预览</button>
+      <button type="button" class="btn btn-sm sub-tab ${modalViewMode === 'edit' ? 'active' : ''}" onclick="switchModalView('edit')">在线编辑</button>
+      <button type="button" class="btn btn-sm sub-tab ${modalViewMode === 'md' ? 'active' : ''}" onclick="switchModalView('md')">Markdown</button>
       <button type="button" class="btn btn-sm sub-tab ${modalViewMode === 'meta' ? 'active' : ''}" onclick="switchModalView('meta')">审核与来源</button>
     </div>
     ${bodyPanel}
   `;
 }
 
+async function saveArticleEdit(pushAfterSave = false) {
+  if (!modalArticle || !modalArticle.date) return;
+  const dateStr = modalArticle.date;
+  const titleEl = document.getElementById('edit-art-title');
+  const subtitleEl = document.getElementById('edit-art-subtitle');
+  const categoryEl = document.getElementById('edit-art-category');
+  const authorEl = document.getElementById('edit-art-author');
+  const mdEl = document.getElementById('edit-art-md');
+  if (!titleEl || !mdEl) return;
+
+  const title = titleEl.value.trim();
+  const subtitle = subtitleEl ? subtitleEl.value.trim() : '';
+  const category = categoryEl ? categoryEl.value.trim() : (modalArticle.category || 'AI新闻');
+  const author = authorEl ? authorEl.value.trim() : (modalArticle.author || '');
+  const article_md = mdEl.value;
+
+  if (!title) {
+    toast('请输入文章标题', 'error');
+    titleEl.focus();
+    return;
+  }
+  if (!article_md.trim()) {
+    toast('请输入文章正文', 'error');
+    mdEl.focus();
+    return;
+  }
+
+  const saveBtn = document.getElementById('btn-save-article-edit');
+  const pushBtn = document.getElementById('btn-save-push-article');
+  if (saveBtn) saveBtn.disabled = true;
+  if (pushBtn) pushBtn.disabled = true;
+  if (pushAfterSave && pushBtn) {
+    pushBtn.textContent = '保存并推送中...';
+  } else if (saveBtn) {
+    saveBtn.textContent = '保存中...';
+  }
+
+  try {
+    const res = await api(`/api/articles/${encodeURIComponent(dateStr)}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        title,
+        subtitle,
+        category,
+        author,
+        article_md
+      })
+    });
+    if (res && res.item) {
+      modalArticle = res.item;
+    }
+    const titleHeader = document.getElementById('article-modal-title');
+    if (titleHeader && modalArticle) {
+      titleHeader.textContent = `${modalArticle.date} · ${modalArticle.title}`;
+    }
+
+    if (!pushAfterSave) {
+      modalViewMode = 'html';
+      renderArticleModalBody();
+      toast('文章已保存', 'success');
+      await refreshWorkspaceAfterChange();
+      return;
+    }
+
+    const draftRes = await api(`/api/wechat/draft/${encodeURIComponent(dateStr)}`, {
+      method: 'POST',
+      body: JSON.stringify({ simulate_failure: false })
+    });
+    toast(
+      draftRes.message || (draftRes.ok ? '已保存并推送草稿' : '文章已保存，推送草稿失败'),
+      draftRes.ok ? 'success' : 'error'
+    );
+    try {
+      const latest = await api(`/api/articles/${encodeURIComponent(dateStr)}`);
+      if (modalArticle && modalArticle.date === dateStr) {
+        modalArticle = latest;
+      }
+    } catch {}
+    if (modalArticle && modalArticle.date === dateStr) {
+      modalViewMode = 'html';
+      renderArticleModalBody();
+    }
+    await refreshWorkspaceAfterChange();
+  } catch (e) {
+    if (e && e.isAuth) return;
+    toast((pushAfterSave ? '保存并推送失败：' : '保存失败：') + e.message, 'error');
+  } finally {
+    if (saveBtn && saveBtn.isConnected) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '保存修改';
+    }
+    if (pushBtn && pushBtn.isConnected) {
+      pushBtn.disabled = false;
+      pushBtn.textContent = '保存并推草稿';
+    }
+  }
+}
+
 async function copyModalHtml() {
   if (!modalArticle || !modalArticle.article_html) {
     return toast('暂无可复制的 HTML 内容', 'error');
   }
+  const text = modalArticle.article_html;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('已复制 HTML', 'success');
+      return;
+    } catch {}
+  }
+
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.left = '-9999px';
+  ta.style.top = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, text.length);
+  let copied = false;
   try {
-    await navigator.clipboard.writeText(modalArticle.article_html);
-    toast('已复制公众号 HTML 到剪贴板', 'success');
+    copied = document.execCommand('copy');
   } catch {
-    toast('剪贴板受限，请切换至 Markdown 视图手动复制', 'error');
+    copied = false;
+  } finally {
+    document.body.removeChild(ta);
+  }
+  if (copied) {
+    toast('已复制 HTML', 'success');
+  } else {
+    toast('复制失败，请手动复制', 'error');
   }
 }
 
-// ---------- Tab 3: 发布记录 (+ 条件显示的待重试/失败队列) ----------
+// ---------- Tab 3: 发布记录 ----------
 function resetPublishFilters() {
   document.getElementById('publish-q').value = '';
   document.getElementById('publish-status').value = '';
@@ -1058,7 +1356,6 @@ async function loadPublishTab(resetPage = false) {
     api('/api/wechat/drafts')
   ]);
 
-  // Queued / failed retry section (only shown when non-empty)
   const pendingTasks = (draftData.items || []).filter(d => d.status === 'queued' || d.status === 'failed');
   const retryCard = document.getElementById('publish-retry-card');
   const retryBadge = document.getElementById('nav-retry-badge');
@@ -1090,7 +1387,6 @@ async function loadPublishTab(resetPage = false) {
     if (retryBadge) retryBadge.classList.add('hidden');
   }
 
-  // Publish records table
   const records = pubData.items || [];
   const total = Number(pubData.total ?? pubData.count ?? records.length);
 
@@ -1105,7 +1401,7 @@ async function loadPublishTab(resetPage = false) {
 
   const tb = document.getElementById('publish-tbody');
   if (!records.length) {
-    tb.innerHTML = '<tr><td colspan="7" class="empty">暂无符合条件的草稿或发布记录</td></tr>';
+    tb.innerHTML = '<tr><td colspan="7" class="empty">暂无发布记录</td></tr>';
     syncPublishSelectionUI();
     return;
   }
@@ -1125,14 +1421,14 @@ async function loadPublishTab(resetPage = false) {
       <td class="nowrap">${statusBadge(r.status)}</td>
       <td>
         ${r.published_url
-          ? `<div><a href="${esc(safeUrl(r.published_url))}" target="_blank" rel="noopener noreferrer">查看公众号文章</a></div>`
+          ? `<div><a href="${esc(safeUrl(r.published_url))}" target="_blank" rel="noopener noreferrer">查看文章</a></div>`
           : ''}
         <div class="muted" style="font-size:12px;">${esc(r.notes || '-')}</div>
       </td>
       <td class="nowrap">
         <div class="row-actions">
           ${r.status !== 'manual_published'
-            ? `<button type="button" class="btn btn-sm btn-success" data-id="${Number(r.id)}" data-title="${esc(r.title)}" data-notes="${esc(r.notes || '')}" onclick="openPublishModal(Number(this.dataset.id), this.dataset.title, this.dataset.notes)">标记已人工发布</button>`
+            ? `<button type="button" class="btn btn-sm btn-success" data-id="${Number(r.id)}" data-title="${esc(r.title)}" data-notes="${esc(r.notes || '')}" onclick="openPublishModal(Number(this.dataset.id), this.dataset.title, this.dataset.notes)">标记已发布</button>`
             : '<span class="badge badge-green">已完成</span>'}
           <button type="button" class="btn btn-sm btn-danger-ghost" data-id="${Number(r.id)}" data-date="${esc(r.article_date || '')}" data-title="${esc(r.title || '')}" onclick="deletePublishRecordItem(Number(this.dataset.id), this.dataset.date, this.dataset.title, this)">删除</button>
         </div>
@@ -1144,21 +1440,15 @@ async function loadPublishTab(resetPage = false) {
 
 async function deletePublishRecordItem(id, articleDate, title, btnEl) {
   if (!id) return;
-  const ok = confirm(
-    `确认删除发布记录「${title || articleDate || ('#' + id)}」吗？\n\n注意：删除该发布记录将同步删除「文章管理」中对应的文章记录，以及本地图片与存储缓存，且无法恢复。`
-  );
-  if (!ok) return;
+  if (!confirm(`确认删除发布记录「${title || articleDate || ('#' + id)}」吗？`)) return;
   if (btnEl) {
     btnEl.disabled = true;
     btnEl.textContent = '删除中...';
   }
   try {
     const res = await api(`/api/publish-records/${Number(id)}`, { method: 'DELETE' });
-    const delRec = Number(res.deleted_publish_records ?? 1);
-    const delArt = Number(res.deleted_articles ?? 0);
     const freed = res.freed_human || formatBytes(res.freed_bytes || 0);
-    const files = Number(res.removed_files || 0);
-    toast(`已删除 ${delRec} 条发布记录、同步删除 ${delArt} 篇文章（清理文件 ${files} 个，释放 ${freed}）`, 'success');
+    toast(`已删除记录，释放 ${freed}`, 'success');
     if (modalArticle && articleDate && modalArticle.date === articleDate) closeArticleModal();
     await refreshWorkspaceAfterChange();
   } catch (e) {
@@ -1174,10 +1464,7 @@ async function deletePublishRecordItem(id, articleDate, title, btnEl) {
 async function batchDeletePublishRecords() {
   const ids = getSelectedPublishIds();
   if (!ids.length) return;
-  const ok = confirm(
-    `确认批量清理选中的 ${ids.length} 条发布记录吗？\n\n注意：删除发布记录将同步删除「文章管理」中对应的文章记录，以及本地图片与存储缓存，且无法恢复。`
-  );
-  if (!ok) return;
+  if (!confirm(`确认清理选中的 ${ids.length} 条发布记录吗？`)) return;
   const btn = document.getElementById('btn-publish-batch-delete');
   if (btn) {
     btn.disabled = true;
@@ -1189,23 +1476,18 @@ async function batchDeletePublishRecords() {
       body: JSON.stringify({ ids })
     });
     const delRec = Number(res.deleted_records ?? ids.length);
-    const delArt = Number(res.deleted_articles ?? 0);
     const freed = res.freed_human || formatBytes(res.freed_bytes || 0);
-    const files = Number(res.removed_files || 0);
-    toast(`已清理 ${delRec} 条发布记录、同步删除 ${delArt} 篇文章（清理文件 ${files} 个，释放 ${freed}）`, 'success');
+    toast(`已清理 ${delRec} 条记录，释放 ${freed}`, 'success');
     await refreshWorkspaceAfterChange();
   } catch (e) {
     if (e && e.isAuth) return;
-    toast('批量清理发布记录失败：' + e.message, 'error');
+    toast('批量清理失败：' + e.message, 'error');
     syncPublishSelectionUI();
   }
 }
 
 async function clearAllPublishRecords() {
-  const ok = confirm(
-    '确认清空全部发布记录与缓存吗？\n\n注意：清空发布记录将同步删除「文章管理」中所有对应的文章记录，以及全部本地图片与存储缓存，且无法恢复！'
-  );
-  if (!ok) return;
+  if (!confirm('确认清空全部发布记录吗？')) return;
   const btn = document.getElementById('btn-publish-clear-all');
   if (btn) {
     btn.disabled = true;
@@ -1217,17 +1499,15 @@ async function clearAllPublishRecords() {
       body: JSON.stringify({ all: true })
     });
     const delRec = Number(res.deleted_records ?? 0);
-    const delArt = Number(res.deleted_articles ?? 0);
     const freed = res.freed_human || formatBytes(res.freed_bytes || 0);
-    const files = Number(res.removed_files || 0);
-    toast(`已清空 ${delRec} 条发布记录、同步删除 ${delArt} 篇文章（清理文件 ${files} 个，释放 ${freed}）`, 'success');
+    toast(`已清空 ${delRec} 条记录，释放 ${freed}`, 'success');
     closeArticleModal();
     await refreshWorkspaceAfterChange();
   } catch (e) {
     if (e && e.isAuth) return;
     toast('清空发布记录失败：' + e.message, 'error');
   } finally {
-    if (btn) btn.textContent = '清空记录与缓存';
+    if (btn) btn.textContent = '清空';
     syncPublishSelectionUI();
   }
 }
@@ -1239,7 +1519,7 @@ async function retryDraftTask(taskId, btnEl) {
   }
   try {
     const res = await api(`/api/wechat/draft/retry/${Number(taskId)}`, { method: 'POST' });
-    toast(res.message || (res.ok ? '草稿重试成功' : '重试仍未成功'), res.ok ? 'success' : 'error');
+    toast(res.message || (res.ok ? '重试成功' : '重试失败'), res.ok ? 'success' : 'error');
     await refreshWorkspaceAfterChange();
   } catch (e) {
     if (e && e.isAuth) return;
@@ -1254,7 +1534,7 @@ async function retryDraftTask(taskId, btnEl) {
 async function processRetryQueue() {
   try {
     const res = await api('/api/wechat/drafts/process-queue', { method: 'POST' });
-    toast(`队列处理完成：共 ${res.processed || 0} 条，成功 ${res.succeeded || 0} 条`, 'success');
+    toast(`已处理 ${res.processed || 0} 条，成功 ${res.succeeded || 0} 条`, 'success');
     await refreshWorkspaceAfterChange();
   } catch (e) {
     if (e && e.isAuth) return;
@@ -1265,11 +1545,11 @@ async function processRetryQueue() {
 // Mark Manual Published Modal
 function openPublishModal(recordId, title, existingNotes) {
   pendingPublishRecordId = recordId;
-  document.getElementById('publish-modal-subtitle').textContent = `确认文章《${title}》已在微信公众号后台人工审核并发布：`;
+  document.getElementById('publish-modal-subtitle').textContent = `《${title}》`;
   document.getElementById('pub-url-input').value = '';
   document.getElementById('pub-notes-input').value = existingNotes && !existingNotes.includes('待人工')
     ? existingNotes
-    : '已在公众号后台人工审核并发布';
+    : '已发布';
   document.getElementById('publish-modal').classList.add('open');
   setTimeout(() => document.getElementById('pub-url-input').focus(), 40);
 }
@@ -1295,14 +1575,14 @@ document.getElementById('publish-modal-form').addEventListener('submit', async (
       })
     });
     closePublishModal();
-    toast('已标记为人工发布完成', 'success');
+    toast('已标记为已发布', 'success');
     await refreshWorkspaceAfterChange();
   } catch (e) {
     if (e && e.isAuth) return;
     toast('更新发布记录失败：' + e.message, 'error');
   } finally {
     btn.disabled = false;
-    btn.textContent = '确认已发布';
+    btn.textContent = '确认';
   }
 });
 
@@ -1318,14 +1598,14 @@ async function loadSettingsAndBackups(prefetchedConfig = null) {
   const configured = Boolean(cfg.wechat_configured ?? (cfg.wechat_appid && hasSecret));
   authState.wechat_configured = configured;
   const wxBadge = document.getElementById('cfg-wx-status-badge');
-  wxBadge.textContent = configured ? '微信推送已配置' : '尚未配置推送凭证';
+  wxBadge.textContent = configured ? '已配置' : '未配置';
   wxBadge.className = 'badge ' + (configured ? 'badge-green' : 'badge-yellow');
 
   document.getElementById('cfg-appid').value = cfg.wechat_appid || '';
   document.getElementById('cfg-secret').value = '';
   setPasswordVisibility('cfg-secret', document.getElementById('cfg-secret-toggle'), false);
   document.getElementById('cfg-secret').placeholder = hasSecret
-    ? `已配置 (${maskedSecret})，留空则保持不变`
+    ? `已配置 (${maskedSecret})，留空保持不变`
     : '请输入 AppSecret';
   document.getElementById('cfg-secret-status').textContent = hasSecret
     ? `已配置 ${maskedSecret}`
@@ -1342,30 +1622,22 @@ async function loadSettingsAndBackups(prefetchedConfig = null) {
 
   const diskHuman = cfg.disk_usage_human || (cfg.disk_usage_bytes != null ? formatBytes(cfg.disk_usage_bytes) : '--');
   document.getElementById('rt-disk').textContent = diskHuman;
-  const sql = cfg.sqlite || {};
-  document.getElementById('rt-sqlite').textContent = `${String(sql.journal_mode || 'wal').toUpperCase()} (${Number(sql.busy_timeout_ms || 5000)}ms)`;
+  document.getElementById('rt-sqlite').textContent = '正常';
   document.getElementById('rt-queued').textContent = `${Number(cfg.queued_drafts || 0)} 条`;
   document.getElementById('rt-backups').textContent = `${Number(cfg.backups_count || 0)} 份`;
 
-  const backupDirEl = document.getElementById('backup-dir-path');
-  if (backupDirEl) {
-    const baseDir = String(cfg.data_dir || '').replace(/[\\/]+$/, '');
-    backupDirEl.textContent = baseDir ? `${baseDir}/backups` : 'backups';
-  }
-
-  const retainCount = Number(bk.retain_count || cfg.backup_retain_count || 7);
-  document.getElementById('backup-retain-badge').textContent = `保留最新 ${retainCount} 份 · 当前 ${Number(bk.count || 0)} 份`;
+  document.getElementById('backup-retain-badge').textContent = `${Number(bk.count || 0)} 份`;
 
   const tb = document.getElementById('backups-tbody');
   const items = bk.items || [];
   if (!items.length) {
-    tb.innerHTML = '<tr><td colspan="4" class="empty">暂无备份文件，点击上方“一键备份数据库”即可创建</td></tr>';
+    tb.innerHTML = '<tr><td colspan="4" class="empty">暂无备份</td></tr>';
     return;
   }
   tb.innerHTML = items.map(b => `
     <tr>
       <td class="mono">${esc(b.filename)}</td>
-      <td>${b.trigger === 'scheduled' ? '<span class="badge badge-gray">每日自动</span>' : '<span class="badge badge-blue">手动触发</span>'}</td>
+      <td>${b.trigger === 'scheduled' ? '<span class="badge badge-gray">自动</span>' : '<span class="badge badge-blue">手动</span>'}</td>
       <td class="num">${formatBytes(b.size_bytes)}</td>
       <td class="nowrap num">${esc(b.created_at)}</td>
     </tr>
@@ -1394,7 +1666,7 @@ async function saveSettings() {
     if (secret) payload.wechat_appsecret = secret;
 
     const savedCfg = await api('/api/config', { method: 'PUT', body: JSON.stringify(payload) });
-    toast('系统配置已保存', 'success');
+    toast('配置已保存', 'success');
     await Promise.all([
       refreshHealthBar(),
       refreshLogAlertDot(),
@@ -1419,16 +1691,14 @@ async function runCleanupNow() {
       api('/api/cleanup/run', { method: 'POST' })
     ]);
     const freed = Number(pushedRes.freed_bytes || 0) + Number(oldRes.freed_bytes || 0);
-    const removedFiles = Number(pushedRes.removed_files || 0);
-    const removedDirs = (oldRes.removed_incoming?.length || 0) + (oldRes.removed_articles?.length || 0);
-    toast(`清理完成：已清图片 ${removedFiles} 个，过期目录 ${removedDirs} 个，释放 ${formatBytes(freed)}`, 'success');
+    toast(`清理完成，释放 ${formatBytes(freed)}`, 'success');
     await refreshWorkspaceAfterChange();
   } catch (e) {
     if (e && e.isAuth) return;
-    toast('空间清理失败：' + e.message, 'error');
+    toast('清理失败：' + e.message, 'error');
   } finally {
     btn.disabled = false;
-    btn.textContent = '立即清理过期/已推图片';
+    btn.textContent = '清理缓存';
   }
 }
 
@@ -1438,14 +1708,14 @@ async function runBackupNow() {
   btn.textContent = '备份中...';
   try {
     const res = await api('/api/backups/run', { method: 'POST' });
-    toast(`备份成功：${res.filename} (${formatBytes(res.size_bytes)})`, 'success');
+    toast(`备份成功：${res.filename}`, 'success');
     await refreshWorkspaceAfterChange();
   } catch (e) {
     if (e && e.isAuth) return;
     toast('备份失败：' + e.message, 'error');
   } finally {
     btn.disabled = false;
-    btn.textContent = '一键备份数据库';
+    btn.textContent = '备份数据库';
   }
 }
 
@@ -1510,7 +1780,7 @@ async function loadLogs(resetPage = false) {
     updatePaginationUI('logs', st);
 
     if (!items.length) {
-      body.innerHTML = '<div class="empty">暂无符合条件的任务日志</div>';
+      body.innerHTML = '<div class="empty">暂无日志</div>';
       return;
     }
 
@@ -1556,6 +1826,7 @@ document.addEventListener('keydown', (e) => {
 // ---------- Boot ----------
 (async function boot() {
   showBoot();
+  startStatusPolling();
   try {
     const me = await api('/api/auth/me', { skipAuthRedirect: true });
     authState = {

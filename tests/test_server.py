@@ -1,4 +1,4 @@
-"""Unit tests for AI Media Docker server (v1.3.0: modular backend, security, dedup, pagination)."""
+"""Unit tests for AI Media Docker server (v1.4.0: security hardening, edit/batch APIs, dedup, material reuse)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 SERVER_ROOT = Path(__file__).resolve().parents[1]
@@ -445,13 +446,17 @@ class ServerCoreTestCase(unittest.TestCase):
                 "SELECT COUNT(*) AS c FROM task_logs WHERE stage = 'win_produce' AND status = 'completed'"
             ).fetchone()["c"]
             topics_cnt = conn.execute("SELECT COUNT(*) AS c FROM topics").fetchone()["c"]
-            images_cnt = conn.execute("SELECT COUNT(*) AS c FROM images").fetchone()["c"]
+            tbl_names = {
+                r["name"]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
             news_cnt = conn.execute("SELECT COUNT(*) AS c FROM news_items").fetchone()["c"]
 
         self.assertEqual(collect_logs, 1)
         self.assertEqual(produce_logs, 1)
         self.assertEqual(topics_cnt, 0)
-        self.assertEqual(images_cnt, 0)
+        self.assertNotIn("images", tbl_names)
+        self.assertNotIn("metrics", tbl_names)
         self.assertEqual(news_cnt, 2)
 
     def test_toctou_slot_allocation_lock_concurrent_publish(self) -> None:
@@ -513,10 +518,14 @@ class ServerCoreTestCase(unittest.TestCase):
         with db.get_conn() as conn:
             art_cnt = conn.execute("SELECT COUNT(*) AS c FROM articles").fetchone()["c"]
             topics_cnt = conn.execute("SELECT COUNT(*) AS c FROM topics").fetchone()["c"]
-            images_cnt = conn.execute("SELECT COUNT(*) AS c FROM images").fetchone()["c"]
+            tbl_names = {
+                r["name"]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
         self.assertEqual(art_cnt, 3)
         self.assertEqual(topics_cnt, 0)
-        self.assertEqual(images_cnt, 0)
+        self.assertNotIn("images", tbl_names)
+        self.assertNotIn("metrics", tbl_names)
 
     def test_repush_media_cleaned_article_regenerates_cover(self) -> None:
         date_str = "2026-11-26-01"
@@ -632,19 +641,11 @@ class ServerCoreTestCase(unittest.TestCase):
                 (date_str, f"articles/{date_str}/cover.png", ts, ts),
             )
             conn.execute(
-                "INSERT INTO images (date, filename, rel_path, size_bytes, sha256, kind, created_at) VALUES (?, 'cover.png', ?, 1028, 'abc', 'cover', ?)",
-                (date_str, f"articles/{date_str}/cover.png", ts),
-            )
-            conn.execute(
                 "INSERT INTO draft_tasks (article_date, title, mode, status, created_at, updated_at) VALUES (?, '待清理文章', 'real', 'success', ?, ?)",
                 (date_str, ts, ts),
             )
             conn.execute(
                 "INSERT INTO publish_records (article_date, title, status, created_at, updated_at) VALUES (?, '待清理文章', 'draft_ready', ?, ?)",
-                (date_str, ts, ts),
-            )
-            conn.execute(
-                "INSERT INTO metrics (article_date, recorded_date, reads, created_at, updated_at) VALUES (?, '2026-11-25', 100, ?, ?)",
                 (date_str, ts, ts),
             )
             conn.execute(
@@ -659,7 +660,7 @@ class ServerCoreTestCase(unittest.TestCase):
         self.assertEqual(res["deleted_articles"], 1)
         self.assertEqual(res["deleted_publish_records"], 1)
         self.assertEqual(res["deleted_draft_tasks"], 1)
-        self.assertEqual(res["deleted_images"], 1)
+        self.assertEqual(res["deleted_images"], 0)
         self.assertEqual(res["removed_files"], 3)
         self.assertGreater(res["freed_bytes"], 1024)
         self.assertTrue(res["freed_human"])
@@ -669,10 +670,8 @@ class ServerCoreTestCase(unittest.TestCase):
         with db.get_conn() as conn:
             for tbl, col in (
                 ("articles", "date"),
-                ("images", "date"),
                 ("draft_tasks", "article_date"),
                 ("publish_records", "article_date"),
-                ("metrics", "article_date"),
                 ("topics", "date"),
             ):
                 cnt = conn.execute(f"SELECT COUNT(*) AS c FROM {tbl} WHERE {col} = ?", (date_str,)).fetchone()["c"]
@@ -729,10 +728,6 @@ class ServerCoreTestCase(unittest.TestCase):
                 "INSERT INTO articles (date, title, cover_path, status, ingested_at, updated_at) VALUES (?, 'Test Article', ?, 'draft_uploaded', ?, ?)",
                 (date_str, f"articles/{date_str}/cover.png", ts, ts),
             )
-            conn.execute(
-                "INSERT INTO images (date, filename, rel_path, size_bytes, sha256, kind, created_at) VALUES (?, 'cover.png', ?, 1028, 'abc', 'cover', ?)",
-                (date_str, f"articles/{date_str}/cover.png", ts),
-            )
 
         res = db.cleanup_pushed_article_media(date_str)
         self.assertTrue(res["ok"])
@@ -746,9 +741,7 @@ class ServerCoreTestCase(unittest.TestCase):
 
         with db.get_conn() as conn:
             art = conn.execute("SELECT cover_path FROM articles WHERE date = ?", (date_str,)).fetchone()
-            img_cnt = conn.execute("SELECT COUNT(*) AS c FROM images WHERE date = ?", (date_str,)).fetchone()["c"]
         self.assertEqual(art["cover_path"], "")
-        self.assertEqual(img_cnt, 0)
 
     def test_disk_usage_helper_and_cache(self) -> None:
         usage1 = db.get_data_disk_usage()
@@ -845,6 +838,311 @@ class ServerCoreTestCase(unittest.TestCase):
         self.assertFalse(any("add_material" in u for u in called_urls))
         self.assertTrue(any("draft/add" in u for u in called_urls))
 
+    def test_markdown_to_wechat_html_and_xss_sanitization(self) -> None:
+        md = (
+            "# 标题一\n\n"
+            "## 二级小节\n\n"
+            "> 引用提示文本\n\n"
+            "- 列表项 **加粗** 与 `行内代码`\n"
+            "- 链接 [安全](https://example.com/a) 和 [危险](javascript:alert(1))\n\n"
+            "<script>alert('xss')</script>\n\n"
+            "```python\nprint('hello')\n```\n"
+        )
+        rendered = html_utils.markdown_to_wechat_html(md, title="标题一")
+        self.assertIn("<h1", rendered)
+        self.assertIn("<h2", rendered)
+        self.assertIn("<blockquote", rendered)
+        self.assertIn("<strong>加粗</strong>", rendered)
+        self.assertIn("<code", rendered)
+        self.assertIn('href="https://example.com/a"', rendered)
+        self.assertNotIn("javascript:", rendered.lower())
+        self.assertNotIn("<script", rendered.lower())
+
+    def test_auth_trusted_proxy_ip_rate_limiter_lru_cap_and_csrf(self) -> None:
+        def _req(peer: str, headers: dict[str, str]):
+            return SimpleNamespace(
+                client=SimpleNamespace(host=peer) if peer else None,
+                headers={k.lower(): v for k, v in headers.items()},
+            )
+
+        # Untrusted public peer must ignore spoofed XFF / XRI
+        self.assertEqual(
+            auth.get_client_ip(_req("198.51.100.9", {"X-Forwarded-For": "1.2.3.4", "X-Real-IP": "5.6.7.8"})),
+            "198.51.100.9",
+        )
+        # Private Docker proxy trusts X-Real-IP first
+        self.assertEqual(
+            auth.get_client_ip(_req("172.18.0.5", {"X-Real-IP": "203.0.113.44", "X-Forwarded-For": "1.1.1.1, 203.0.113.44"})),
+            "203.0.113.44",
+        )
+        # Without X-Real-IP, pick rightmost non-private IP in XFF (prevent left-side spoofing)
+        self.assertEqual(
+            auth.get_client_ip(_req("172.18.0.5", {"X-Forwarded-For": "8.8.8.8, 203.0.113.55, 10.0.0.2"})),
+            "203.0.113.55",
+        )
+        # All private XFF -> rightmost valid IP
+        self.assertEqual(
+            auth.get_client_ip(_req("127.0.0.1", {"X-Forwarded-For": "10.0.0.1, 172.16.0.2"})),
+            "172.16.0.2",
+        )
+
+        # Rate limiter strict MAX_TRACKED_IPS = 1024 cap with LRU eviction
+        auth.reset_login_rate_limiter()
+        base_t = 5000.0
+        for i in range(auth.MAX_TRACKED_IPS + 50):
+            auth.record_login_failure(f"198.51.100.{i}", now_ts=base_t + i * 0.01)
+        self.assertEqual(len(auth._LOGIN_FAILURES), auth.MAX_TRACKED_IPS)
+        self.assertNotIn("198.51.100.0", auth._LOGIN_FAILURES)
+        self.assertIn(f"198.51.100.{auth.MAX_TRACKED_IPS + 49}", auth._LOGIN_FAILURES)
+
+        # CSRF Origin/Referer helper
+        self.assertTrue(auth.is_csrf_origin_valid(_req("172.18.0.5", {"Host": "news.example.com", "Origin": "https://news.example.com"})))
+        self.assertTrue(auth.is_csrf_origin_valid(_req("172.18.0.5", {"Host": "ai-media-server:8000", "X-Forwarded-Host": "news.example.com", "Origin": "https://news.example.com:443"})))
+        self.assertTrue(auth.is_csrf_origin_valid(_req("172.18.0.5", {"Host": "news.example.com", "Referer": "https://news.example.com/tab"})))
+        self.assertTrue(auth.is_csrf_origin_valid(_req("172.18.0.5", {"Host": "news.example.com"})))
+        self.assertFalse(auth.is_csrf_origin_valid(_req("172.18.0.5", {"Host": "news.example.com", "Origin": "https://evil.example.net"})))
+        self.assertFalse(auth.is_csrf_origin_valid(_req("172.18.0.5", {"Host": "news.example.com", "Origin": "null"})))
+
+    def test_translator_zh_punctuation_breaker_langpair_pinning_and_fallback_review(self) -> None:
+        # Chinese punctuation splitting without spaces
+        zh_para = "第一句中文测试内容。第二句中文测试内容！第三句中文测试内容？第四句中文测试内容；第五句收尾。"
+        zh_chunks = translator.split_text_chunks(zh_para, max_chars=24)
+        self.assertGreaterEqual(len(zh_chunks), 3)
+        for ch in zh_chunks:
+            self.assertLessEqual(len(ch), 24)
+
+        # MyMemory langpair detection
+        self.assertEqual(translator._detect_mymemory_langpair("Open source AI release 2026"), "en|zh-CN")
+        self.assertEqual(translator._detect_mymemory_langpair("オープンソースAIモデルの最新発表"), "autodetect|zh-CN")
+
+        # Partial MyMemory sub-chunk preservation
+        long_en = "\n\n".join(
+            f"Paragraph {i}: Deterministic scheduling engine achieves high throughput across edge clusters."
+            for i in range(6)
+        )
+        call_idx = 0
+
+        class _PartialMyMemoryClient:
+            async def get(self, _url: str, *, params: dict, **_kwargs):
+                nonlocal call_idx
+                call_idx += 1
+                if call_idx == 2:
+                    return SimpleNamespace(status_code=503, json=lambda: {})
+                return SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {"responseStatus": 200, "responseData": {"translatedText": f"译段{call_idx}"}},
+                )
+
+        partial_res = asyncio.run(translator._translate_chunk_mymemory(_PartialMyMemoryClient(), long_en))
+        self.assertIsNotNone(partial_res)
+        self.assertIn("译段1", partial_res or "")
+
+        # Per-article channel circuit breaker skips channel after 2 consecutive failures
+        google_calls = 0
+        mymemory_calls = 0
+
+        async def _count_google(_client, _chunk):
+            nonlocal google_calls
+            google_calls += 1
+            return None
+
+        async def _count_mymemory(_client, _chunk):
+            nonlocal mymemory_calls
+            mymemory_calls += 1
+            return None
+
+        tok = translator._SHARED_HTTP_CLIENT.set(SimpleNamespace())
+        try:
+            with (
+                patch.object(translator, "_translate_chunk_google", side_effect=_count_google),
+                patch.object(translator, "_translate_chunk_mymemory", side_effect=_count_mymemory),
+                patch.object(translator, "fetch_source_paragraphs", new=AsyncMock(return_value=["Para one." * 5, "Para two." * 5])),
+            ):
+                # 1 title + 1 summary + 1 body = 3 translate_to_zh calls -> breaker stops after 2 failures
+                bundle = asyncio.run(
+                    translator.build_translated_article_bundle(
+                        article_date="2026-12-03-01",
+                        title="Untranslated Headline",
+                        url="https://example.com/news",
+                        source_name="Example",
+                        summary="Untranslated summary text.",
+                    )
+                )
+        finally:
+            translator._SHARED_HTTP_CLIENT.reset(tok)
+        self.assertEqual(google_calls, 2)
+        self.assertEqual(mymemory_calls, 2)
+        self.assertTrue(bundle["review"]["needs_manual_review"])
+        self.assertFalse(bundle["review"]["checks"]["translated"])
+
+        # Empty summary + fetch failure produces concise note instead of repeating title verbatim
+        with (
+            patch.object(translator, "translate_to_zh", new=AsyncMock(return_value=("中文标题测试", "google_gtx"))),
+            patch.object(translator, "fetch_source_paragraphs", new=AsyncMock(return_value=[])),
+        ):
+            empty_bundle = asyncio.run(
+                translator.build_translated_article_bundle(
+                    article_date="2026-12-03-02",
+                    title="Original English Title",
+                    url="https://example.com/empty",
+                    source_name="Example News",
+                    summary="",
+                )
+            )
+        self.assertIn("原网页暂未提取到正文摘要", empty_bundle["subtitle"])
+        self.assertFalse(empty_bundle["review"]["needs_manual_review"])
+
+        # DNS-rebinding pinning helper
+        p_url, p_host, p_sni = translator._build_pinned_request_target("https://example.com:8443/a?x=1", "93.184.216.34")
+        self.assertEqual(p_url, "https://93.184.216.34:8443/a?x=1")
+        self.assertEqual(p_host, "example.com:8443")
+        self.assertEqual(p_sni, "example.com")
+
+        p6_url, _, _ = translator._build_pinned_request_target("http://example.com/b", "2606:2800:220:1:248:1893:25c8:1946")
+        self.assertEqual(p6_url, "http://[2606:2800:220:1:248:1893:25c8:1946]/b")
+
+    def test_win_sync_running_fix_and_legacy_table_compat(self) -> None:
+        dirs = db.ensure_data_dirs()
+        ts = db.now_iso()
+        # Historical running row fixed idempotently by init_db()
+        with db.get_conn() as conn:
+            db.add_task_log(conn, "2026-12-02", "win_sync", "running", "Windows 同步进行中")
+            # Simulate legacy DB containing deprecated images/metrics tables
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY, date TEXT, filename TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS metrics (id INTEGER PRIMARY KEY, article_date TEXT)"
+            )
+            conn.execute("INSERT INTO images (date, filename) VALUES ('2026-12-01-01', 'cover.png')")
+            conn.execute("INSERT INTO metrics (article_date) VALUES ('2026-12-01-01')")
+            conn.execute(
+                "INSERT INTO articles (date, title, status, ingested_at, updated_at) VALUES ('2026-12-01-01', 'Legacy', 'ready', ?, ?)",
+                (ts, ts),
+            )
+
+        db.init_db()
+        with db.get_conn() as conn:
+            running_cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM task_logs WHERE stage = 'win_sync' AND status = 'running'"
+            ).fetchone()["c"]
+            completed_cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM task_logs WHERE stage = 'win_sync' AND status = 'completed'"
+            ).fetchone()["c"]
+        self.assertEqual(running_cnt, 0)
+        self.assertEqual(completed_cnt, 1)
+
+        del_res = db.delete_article_and_storage("2026-12-01-01", reason="legacy_compat")
+        self.assertEqual(del_res["deleted_images"], 1)
+
+        # Ingest state.json ignores 'running' transient and records win_sync completed
+        state_running = {
+            "stages": {
+                "collect": {"status": "completed", "message": "采集完成"},
+                "sync": {"status": "running", "message": "同步中"},
+            }
+        }
+        _create_incoming_slot(dirs["incoming"], "2026-12-03-01", state_payload=state_running)
+        ing_res = ingest_service.ingest_article_from_incoming("2026-12-03-01")
+        self.assertTrue(ing_res["ok"])
+        with db.get_conn() as conn:
+            sync_running = conn.execute(
+                "SELECT COUNT(*) AS c FROM task_logs WHERE date = '2026-12-03' AND stage = 'win_sync' AND status = 'running'"
+            ).fetchone()["c"]
+            sync_done = conn.execute(
+                "SELECT COUNT(*) AS c FROM task_logs WHERE date = '2026-12-03' AND stage = 'win_sync' AND status = 'completed'"
+            ).fetchone()["c"]
+        self.assertEqual(sync_running, 0)
+        self.assertEqual(sync_done, 1)
+
+    def test_thumb_media_id_cross_push_reuse_and_40007_recovery(self) -> None:
+        date_str = "2026-12-03-05"
+        dirs = db.ensure_data_dirs()
+        art_dir = dirs["articles"] / date_str
+        art_dir.mkdir(parents=True, exist_ok=True)
+        (art_dir / "article.html").write_text("<p>正文内容</p>", encoding="utf-8")
+        ts = db.now_iso()
+        with db.get_conn() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('wechat_appid', 'dummy_app', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (ts,),
+            )
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('wechat_appsecret', 'dummy_sec', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (ts,),
+            )
+            conn.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('wechat_mock_mode', 'false', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (ts,),
+            )
+            conn.execute(
+                "INSERT INTO articles (date, title, cover_path, status, ingested_at, updated_at) "
+                "VALUES (?, '素材复用文章', '', 'ready', ?, ?)",
+                (date_str, ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO draft_tasks (article_date, title, mode, status, media_id, thumb_media_id, created_at, updated_at) "
+                "VALUES (?, '素材复用文章', 'real', 'success', 'old_draft', 'perm_thumb_888', ?, ?)",
+                (date_str, ts, ts),
+            )
+
+        # Case 1: retry_task_id is None -> reuses perm_thumb_888 WITHOUT regenerating cover.png
+        seen_kwargs: list[dict] = []
+
+        async def _reuse_ok(**kwargs):
+            seen_kwargs.append(dict(kwargs))
+            return {
+                "ok": True,
+                "mode": "real",
+                "media_id": "new_draft_1",
+                "thumb_media_id": kwargs.get("existing_thumb_media_id", ""),
+                "message": "ok",
+                "response": {"media_id": "new_draft_1"},
+            }
+
+        with patch.object(drafts_service, "upload_wechat_draft", side_effect=_reuse_ok):
+            r1 = asyncio.run(drafts_service.execute_draft_upload(date_str, trigger="manual"))
+        self.assertTrue(r1["ok"])
+        self.assertFalse(r1["cover_regenerated"])
+        self.assertEqual(seen_kwargs[0].get("existing_thumb_media_id"), "perm_thumb_888")
+        self.assertFalse((art_dir / "cover.png").exists())
+
+        # Case 2: reused thumb rejected with 40007 and cover.png missing -> auto-generates cover and retries once
+        calls = 0
+
+        async def _expire_then_ok(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                self.assertEqual(kwargs.get("existing_thumb_media_id"), "perm_thumb_888")
+                return {
+                    "ok": False,
+                    "mode": "real",
+                    "errcode": 40007,
+                    "error": "invalid media_id",
+                    "response": {"errcode": 40007, "errmsg": "invalid media_id"},
+                }
+            self.assertNotIn("existing_thumb_media_id", kwargs)
+            self.assertTrue(Path(kwargs["cover_path"]).exists())
+            return {
+                "ok": True,
+                "mode": "real",
+                "media_id": "new_draft_2",
+                "thumb_media_id": "fresh_thumb_999",
+                "message": "ok",
+                "response": {"media_id": "new_draft_2"},
+            }
+
+        with patch.object(drafts_service, "upload_wechat_draft", side_effect=_expire_then_ok):
+            r2 = asyncio.run(drafts_service.execute_draft_upload(date_str, trigger="manual"))
+        self.assertTrue(r2["ok"])
+        self.assertTrue(r2["cover_regenerated"])
+        self.assertEqual(calls, 2)
+        self.assertEqual(r2["task"]["thumb_media_id"], "fresh_thumb_999")
+
 
 @unittest.skipUnless(HAS_FASTAPI, "FastAPI TestClient not installed in this environment")
 class ServerApiAuthAndCleanupTestCase(unittest.TestCase):
@@ -891,15 +1189,15 @@ class ServerApiAuthAndCleanupTestCase(unittest.TestCase):
         self.assertEqual(r_304.status_code, 304)
 
         # Static assets MUST load unauthenticated so the login screen renders cleanly
-        r_css = self.client.get("/static/app.css?v=1.3.0")
+        r_css = self.client.get("/static/app.css?v=1.4.0")
         self.assertEqual(r_css.status_code, 200)
-        r_js = self.client.get("/static/app.js?v=1.3.0")
+        r_js = self.client.get("/static/app.js?v=1.4.0")
         self.assertEqual(r_js.status_code, 200)
 
         r_health = self.client.get("/health")
         self.assertEqual(r_health.status_code, 200)
         health_data = r_health.json()
-        self.assertEqual(health_data["version"], "1.3.0")
+        self.assertEqual(health_data["version"], "1.4.0")
         self.assertFalse(health_data["wechat_configured"])
         self.assertGreater(health_data["disk_usage_bytes"], 0)
         self.assertIn("disk_usage_human", health_data)
@@ -1295,10 +1593,6 @@ class ServerApiAuthAndCleanupTestCase(unittest.TestCase):
                 (date_str, title, f"articles/{date_str}/cover.png", ts, ts),
             )
             conn.execute(
-                "INSERT INTO images (date, filename, rel_path, size_bytes, sha256, kind, created_at) VALUES (?, 'cover.png', ?, 1028, 'sha', 'cover', ?)",
-                (date_str, f"articles/{date_str}/cover.png", ts),
-            )
-            conn.execute(
                 "INSERT INTO draft_tasks (article_date, title, mode, status, created_at, updated_at) VALUES (?, ?, 'mock', 'success', ?, ?)",
                 (date_str, title, ts, ts),
             )
@@ -1377,6 +1671,105 @@ class ServerApiAuthAndCleanupTestCase(unittest.TestCase):
         self.assertFalse((db.get_data_dir() / "articles" / "2026-11-25-06").exists())
         self.assertEqual(self.client.get("/api/publish-records").json()["count"], 0)
         self.assertEqual(self.client.get("/api/articles").json()["count"], 0)
+
+    def test_article_edit_put_news_batch_and_csrf_middleware(self) -> None:
+        self.assertEqual(self._login().status_code, 200)
+        date_str = "2026-12-03-01"
+        dirs = db.ensure_data_dirs()
+        art_dir = dirs["articles"] / date_str
+        art_dir.mkdir(parents=True, exist_ok=True)
+        (art_dir / "article.md").write_text("# 原标题\n\n原始内容段落足够二十个字符以上。\n", encoding="utf-8")
+        (art_dir / "article.html").write_text("<p>原标题</p>", encoding="utf-8")
+        (art_dir / "metadata.json").write_text(
+            json.dumps({"date": date_str, "title": "原标题", "custom_keep": "preserve-me"}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        ts = db.now_iso()
+        with db.get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO articles (date, title, subtitle, category, author, publish_mode, status, ingested_at, updated_at)
+                VALUES (?, '原标题', '原摘要', 'AI新闻', '资讯后台管理系统', 'draft_only', 'draft_uploaded', ?, ?)
+                """,
+                (date_str, ts, ts),
+            )
+            for idx in range(1, 5):
+                conn.execute(
+                    """
+                    INSERT INTO news_items (id, date, title, url, category, status, created_at)
+                    VALUES (?, '2026-12-03', ?, ?, ?, 'candidate', ?)
+                    """,
+                    (f"b-{idx}", f"News {idx}", f"https://example.com/{idx}", "AI新闻" if idx <= 3 else "开源工具", ts),
+                )
+
+        # Cross-site cookie POST blocked by CSRF middleware (403)
+        csrf_bad = self.client.post(
+            "/api/news/batch",
+            json={"ids": ["b-1"], "action": "ignore"},
+            headers={"Origin": "https://evil.example.net"},
+        )
+        self.assertEqual(csrf_bad.status_code, 403)
+        self.assertEqual(csrf_bad.json().get("detail"), "跨站请求来源校验失败")
+
+        # PUT /api/articles/{date} validation & success
+        bad_edit = self.client.put(
+            f"/api/articles/{date_str}",
+            json={"title": "新标题", "article_md": "太短"},
+        )
+        self.assertEqual(bad_edit.status_code, 422)
+
+        ok_edit = self.client.put(
+            f"/api/articles/{date_str}",
+            json={
+                "title": "编辑后的全新标题",
+                "subtitle": "更新摘要",
+                "category": "工程实践",
+                "author": "编辑台",
+                "article_md": "# 编辑后的全新标题\n\n这是一段经过在线编辑并超过二十个非空白字符的正文内容。<script>alert(1)</script>\n",
+            },
+        )
+        self.assertEqual(ok_edit.status_code, 200)
+        edited = ok_edit.json()
+        self.assertTrue(edited["ok"])
+        item = edited["item"]
+        self.assertEqual(item["title"], "编辑后的全新标题")
+        self.assertEqual(item["status"], "ready")
+        self.assertEqual(item["metadata"]["custom_keep"], "preserve-me")
+        self.assertEqual(item["metadata"]["publish_mode"], "draft_only")
+        self.assertNotIn("<script", item["article_html"].lower())
+        self.assertIn("编辑后的全新标题", item["article_md"])
+
+        # published_manual preserves status on edit
+        with db.get_conn() as conn:
+            conn.execute("UPDATE articles SET status = 'published_manual' WHERE date = ?", (date_str,))
+        ok_edit2 = self.client.put(
+            f"/api/articles/{date_str}",
+            json={
+                "title": "已发布微调标题",
+                "article_md": "## 微调内容\n\n这是已经人工发布文章的排版补充说明内容，满足二十字符限制。\n",
+            },
+        )
+        self.assertEqual(ok_edit2.status_code, 200)
+        self.assertEqual(ok_edit2.json()["item"]["status"], "published_manual")
+
+        # POST /api/news/batch: ignore -> candidate -> filtered delete
+        r_ign = self.client.post("/api/news/batch", json={"ids": ["b-1", "b-2"], "action": "ignore"})
+        self.assertEqual(r_ign.status_code, 200)
+        self.assertEqual(r_ign.json(), {"ok": True, "action": "ignore", "affected": 2})
+
+        r_cand = self.client.post("/api/news/batch", json={"ids": ["b-1"], "action": "candidate"})
+        self.assertEqual(r_cand.status_code, 200)
+        self.assertEqual(r_cand.json()["affected"], 1)
+
+        r_del_all = self.client.post(
+            "/api/news/batch",
+            json={"all": True, "action": "delete", "category": "AI新闻"},
+        )
+        self.assertEqual(r_del_all.status_code, 200)
+        self.assertEqual(r_del_all.json()["affected"], 3)
+        rem = self.client.get("/api/news").json()
+        self.assertEqual(rem["total"], 1)
+        self.assertEqual(rem["items"][0]["id"], "b-4")
 
 
 if __name__ == "__main__":

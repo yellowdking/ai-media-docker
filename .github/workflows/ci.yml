@@ -56,17 +56,17 @@ jobs:
           for i in $(seq 1 20); do
             if python3 -c "import json,urllib.request,urllib.error; d=json.loads(urllib.request.urlopen('http://127.0.0.1:18088/health', timeout=2).read()); assert d['status']=='ok' and d['version']=='$VER' and d['publish_mode']=='draft_only'" 2>/dev/null; then
               docker exec ai-media-smoke id | grep -q 'uid=10001'
-              python3 -c "
-import json, urllib.request, urllib.error
-try:
-    urllib.request.urlopen('http://127.0.0.1:18088/api/sync/status', timeout=2)
-    raise AssertionError('expected 401 without SYNC_TOKEN')
-except urllib.error.HTTPError as e:
-    assert e.code == 401, e.code
-req = urllib.request.Request('http://127.0.0.1:18088/api/sync/status', headers={'Authorization': 'Bearer ci-smoke-sync-token'})
-res = json.loads(urllib.request.urlopen(req, timeout=2).read())
-assert res['ok'] is True and res['version'] == '$VER' and res['publish_mode'] == 'draft_only'
-"
+              VER="$VER" python3 - <<'PYEOF'
+              import json, os, urllib.request, urllib.error
+              try:
+                  urllib.request.urlopen('http://127.0.0.1:18088/api/sync/status', timeout=2)
+                  raise AssertionError('expected 401 without SYNC_TOKEN')
+              except urllib.error.HTTPError as e:
+                  assert e.code == 401, e.code
+              req = urllib.request.Request('http://127.0.0.1:18088/api/sync/status', headers={'Authorization': 'Bearer ci-smoke-sync-token'})
+              res = json.loads(urllib.request.urlopen(req, timeout=2).read())
+              assert res['ok'] is True and res['version'] == os.environ['VER'] and res['publish_mode'] == 'draft_only'
+              PYEOF
               echo "Docker non-root smoke test passed."
               exit 0
             fi

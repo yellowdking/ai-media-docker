@@ -1,11 +1,13 @@
-# 资讯后台管理系统（v1.4.0）
+# 资讯后台管理系统（v1.5.0）
 
 轻量级自托管 Debian Docker 服务，专为 **本地采集生产 + Debian VPS 接收、一键翻译、在线编辑与微信草稿箱管理** 架构打造，直接拉取预构建镜像运行，无需在服务器本地编译。
 
 ## 核心特性
 
 - **零付费 AI API / 零模型 SDK**：容器内仅运行 FastAPI + SQLite（WAL 模式）+ `httpx`，绝不调用任何大模型 API。
-- **v1.4.0 核心升级**：
+- **v1.5.0 核心升级**：
+  - **HTTPS Bearer-Token 同步接口（`GET /api/sync/status`、`POST /api/sync/articles/{date}`）**：通过 `.env` 配置专用 `SYNC_TOKEN`，支持 Windows 端经 HTTPS 直接安全上传文章 6 文件及元数据并触发入库与草稿推送，无需依赖 SSH/SFTP；`SYNC_TOKEN` 与后台管理员会话权限严格隔离。
+- **v1.4.0 核心特性**：
   - **文章推送前在线编辑（`PUT /api/articles/{date}`）**：支持在线修改标题、副标题、分类、作者与 Markdown 正文，使用纯标准库渲染并经白名单清洗为微信兼容 HTML，原子落盘后自动刷新为可重推状态；
   - **资讯批量操作（`POST /api/news/batch`）**：支持按勾选 ID 或按当前筛选条件批量忽略、恢复候选或清理资讯；
   - **微信永久素材跨推送复用**：跨草稿推送自动复用有效的 `thumb_media_id` 保护永久素材配额；当素材失效（`40007`）且本地已清图时自动补生封面并重传；
@@ -39,7 +41,8 @@ mkdir -p /opt/ai-media/data/{articles,incoming,backups,logs}
 chown -R 10001:10001 /opt/ai-media/data
 PW=$(python3 -c 'import secrets; print(secrets.token_urlsafe(16))')
 SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
-printf 'ADMIN_USER=admin\nADMIN_PASSWORD=%s\nSESSION_SECRET=%s\n' "$PW" "$SECRET" > .env
+SYNC_TOK=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+printf 'ADMIN_USER=admin\nADMIN_PASSWORD=%s\nSESSION_SECRET=%s\nSYNC_TOKEN=%s\n' "$PW" "$SECRET" "$SYNC_TOK" > .env
 # 如需改用 GHCR 镜像，可追加：
 # echo 'AI_MEDIA_IMAGE=ghcr.io/yellowdking/ai-media-docker:latest' >> .env
 chmod 600 .env

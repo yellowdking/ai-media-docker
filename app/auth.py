@@ -123,6 +123,37 @@ def get_admin_credentials() -> tuple[str, str]:
     return admin_user, admin_password
 
 
+def get_sync_token() -> str:
+    return os.environ.get("SYNC_TOKEN", "").strip()
+
+
+def verify_sync_bearer_token(auth_header: str, expected_token: str | None = None) -> bool:
+    expected = (get_sync_token() if expected_token is None else expected_token).strip()
+    if not expected or not auth_header:
+        return False
+    scheme, sep, token = auth_header.strip().partition(" ")
+    clean_token = token.strip()
+    if not sep or scheme.lower() != "bearer" or not clean_token:
+        return False
+    return secrets.compare_digest(clean_token, expected)
+
+
+def require_sync_token(request: Request) -> None:
+    """Enforce dedicated Bearer SYNC_TOKEN on /api/sync/* endpoints (fail-closed)."""
+    if not get_sync_token():
+        raise HTTPException(
+            status_code=503,
+            detail="服务端未配置 SYNC_TOKEN，HTTPS 同步接口未启用",
+        )
+    if not verify_sync_bearer_token(request.headers.get("authorization", "")):
+        client_ip = get_client_ip(request)
+        logger.warning("Rejected unauthorized sync API request from %s", client_ip)
+        raise HTTPException(
+            status_code=401,
+            detail="同步令牌无效或缺失",
+        )
+
+
 def get_session_signing_key() -> bytes:
     _, admin_password = get_admin_credentials()
     session_secret = os.environ.get("SESSION_SECRET", "").strip()

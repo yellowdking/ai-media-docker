@@ -14,6 +14,7 @@ services:
       - ADMIN_USER=${ADMIN_USER:-admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       - SESSION_SECRET=${SESSION_SECRET:-}
+      - SYNC_TOKEN=${SYNC_TOKEN:-}
     volumes:
       - /opt/ai-media/data:/data
     logging:

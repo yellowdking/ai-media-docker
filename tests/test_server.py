@@ -1,4 +1,4 @@
-"""Unit tests for AI Media Docker server (v1.4.0: security hardening, edit/batch APIs, dedup, material reuse)."""
+"""Unit tests for AI Media Docker server (v1.5.0: HTTPS Bearer sync API, security hardening, edit/batch APIs)."""
 
 from __future__ import annotations
 
@@ -1143,18 +1143,40 @@ class ServerCoreTestCase(unittest.TestCase):
         self.assertEqual(calls, 2)
         self.assertEqual(r2["task"]["thumb_media_id"], "fresh_thumb_999")
 
+    def test_sync_bearer_token_verification(self) -> None:
+        old_tok = os.environ.get("SYNC_TOKEN")
+        try:
+            os.environ["SYNC_TOKEN"] = "test-sync-token-123"
+            self.assertEqual(auth.get_sync_token(), "test-sync-token-123")
+            self.assertTrue(auth.verify_sync_bearer_token("Bearer test-sync-token-123"))
+            self.assertTrue(auth.verify_sync_bearer_token("bearer   test-sync-token-123 "))
+            self.assertFalse(auth.verify_sync_bearer_token(""))
+            self.assertFalse(auth.verify_sync_bearer_token("Basic test-sync-token-123"))
+            self.assertFalse(auth.verify_sync_bearer_token("Bearer wrong-token"))
+
+            os.environ.pop("SYNC_TOKEN", None)
+            self.assertFalse(auth.verify_sync_bearer_token("Bearer test-sync-token-123"))
+            self.assertFalse(auth.verify_sync_bearer_token("Bearer ", expected_token=""))
+        finally:
+            if old_tok is None:
+                os.environ.pop("SYNC_TOKEN", None)
+            else:
+                os.environ["SYNC_TOKEN"] = old_tok
+
 
 @unittest.skipUnless(HAS_FASTAPI, "FastAPI TestClient not installed in this environment")
 class ServerApiAuthAndCleanupTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="ai_media_api_test_"))
         self._env_backup = {
-            k: os.environ.get(k) for k in ("DATA_DIR", "ADMIN_USER", "ADMIN_PASSWORD", "SESSION_SECRET")
+            k: os.environ.get(k)
+            for k in ("DATA_DIR", "ADMIN_USER", "ADMIN_PASSWORD", "SESSION_SECRET", "SYNC_TOKEN")
         }
         os.environ["DATA_DIR"] = str(self.tmp)
         os.environ["ADMIN_USER"] = "admin"
         os.environ["ADMIN_PASSWORD"] = "dummy-unit-pass"
         os.environ["SESSION_SECRET"] = "dummy-unit-session-key"
+        os.environ["SYNC_TOKEN"] = "dummy-unit-sync-token"
         auth.reset_login_rate_limiter()
         db.init_db()
         self.client = TestClient(server_main.app)
@@ -1189,15 +1211,15 @@ class ServerApiAuthAndCleanupTestCase(unittest.TestCase):
         self.assertEqual(r_304.status_code, 304)
 
         # Static assets MUST load unauthenticated so the login screen renders cleanly
-        r_css = self.client.get("/static/app.css?v=1.4.0")
+        r_css = self.client.get("/static/app.css?v=1.5.0")
         self.assertEqual(r_css.status_code, 200)
-        r_js = self.client.get("/static/app.js?v=1.4.0")
+        r_js = self.client.get("/static/app.js?v=1.5.0")
         self.assertEqual(r_js.status_code, 200)
 
         r_health = self.client.get("/health")
         self.assertEqual(r_health.status_code, 200)
         health_data = r_health.json()
-        self.assertEqual(health_data["version"], "1.4.0")
+        self.assertEqual(health_data["version"], "1.5.0")
         self.assertFalse(health_data["wechat_configured"])
         self.assertGreater(health_data["disk_usage_bytes"], 0)
         self.assertIn("disk_usage_human", health_data)
@@ -1770,6 +1792,127 @@ class ServerApiAuthAndCleanupTestCase(unittest.TestCase):
         rem = self.client.get("/api/news").json()
         self.assertEqual(rem["total"], 1)
         self.assertEqual(rem["items"][0]["id"], "b-4")
+
+    def test_https_sync_endpoints_auth_upload_ingest_and_draft(self) -> None:
+        # 1. Fail-closed 503 when SYNC_TOKEN is unset
+        os.environ.pop("SYNC_TOKEN", None)
+        r_unset = self.client.get(
+            "/api/sync/status",
+            headers={"Authorization": "Bearer dummy-unit-sync-token"},
+        )
+        self.assertEqual(r_unset.status_code, 503)
+
+        # 2. Restore SYNC_TOKEN: missing/wrong token returns 401; admin cookie alone cannot access /api/sync/*
+        os.environ["SYNC_TOKEN"] = "dummy-unit-sync-token"
+        self.assertEqual(self.client.get("/api/sync/status").status_code, 401)
+        self.assertEqual(
+            self.client.get("/api/sync/status", headers={"Authorization": "Bearer wrong"}).status_code,
+            401,
+        )
+        self.assertEqual(self._login().status_code, 200)
+        self.assertEqual(self.client.get("/api/sync/status").status_code, 401)
+        self.client.post("/api/auth/logout")
+
+        # 3. Token isolation: SYNC_TOKEN Bearer cannot access admin routes (/api/config -> 401)
+        sync_headers = {"Authorization": "Bearer dummy-unit-sync-token"}
+        self.assertEqual(self.client.get("/api/config", headers=sync_headers).status_code, 401)
+
+        # 4. Authenticated GET /api/sync/status
+        r_status = self.client.get("/api/sync/status", headers=sync_headers)
+        self.assertEqual(r_status.status_code, 200)
+        self.assertEqual(
+            r_status.json(),
+            {
+                "ok": True,
+                "service": "ai-media-server",
+                "version": "1.5.0",
+                "publish_mode": "draft_only",
+            },
+        )
+
+        # 5. Reject disallowed filename & SHA-256 mismatch with 400
+        slot_key = "2026-12-12-01"
+        r_bad_name = self.client.post(
+            f"/api/sync/articles/{slot_key}",
+            headers=sync_headers,
+            files=[("files", ("disallowed.txt", b"hello", "text/plain"))],
+        )
+        self.assertEqual(r_bad_name.status_code, 400)
+
+        bad_slot_dir = _create_incoming_slot(
+            self.tmp / "src_bad",
+            slot_key,
+            title="校验失败文章",
+            corrupt_sha_file="article.md",
+        )
+        bad_files = [
+            ("files", (p.name, p.read_bytes(), "application/octet-stream"))
+            for p in sorted(bad_slot_dir.iterdir())
+        ]
+        r_bad_sha = self.client.post(
+            f"/api/sync/articles/{slot_key}",
+            headers=sync_headers,
+            files=bad_files,
+        )
+        self.assertEqual(r_bad_sha.status_code, 400)
+
+        # 6. Full valid upload (6 required + filtered.json + state.json + manifest.json) + auto_push_draft=true
+        good_slot_dir = _create_incoming_slot(
+            self.tmp / "src_good",
+            slot_key,
+            title="HTTPS 同步端到端文章",
+            filtered_payload={
+                "date": "2026-12-12",
+                "candidates": [
+                    {
+                        "id": "https-news-1",
+                        "title": "HTTPS Sync News",
+                        "url": "https://example.com/https-sync-news",
+                        "source_id": "src1",
+                        "source_name": "Example",
+                        "category": "AI新闻",
+                        "score": 9.5,
+                    }
+                ],
+            },
+            state_payload={
+                "date": "2026-12-12",
+                "stages": {
+                    "collect": {"status": "completed", "message": "采集完成"},
+                    "produce": {"status": "completed", "message": "生成完成"},
+                },
+            },
+        )
+        good_files = [
+            ("files", (p.name, p.read_bytes(), "application/octet-stream"))
+            for p in sorted(good_slot_dir.iterdir())
+        ]
+        r_ok = self.client.post(
+            f"/api/sync/articles/{slot_key}?auto_push_draft=true",
+            headers=sync_headers,
+            files=good_files,
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        body = r_ok.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["date"], slot_key)
+        self.assertTrue(body["verified"])
+        self.assertEqual(body["uploaded_files"][-1], "manifest.json")
+        self.assertTrue(body["ingest"]["ok"])
+        self.assertEqual(body["ingest"]["news_ingested"], 1)
+        self.assertTrue(body["wechat_draft"]["ok"])
+
+        with db.get_conn() as conn:
+            art = conn.execute("SELECT title, status FROM articles WHERE date = ?", (slot_key,)).fetchone()
+            news_cnt = conn.execute("SELECT COUNT(*) AS c FROM news_items WHERE id = 'https-news-1'").fetchone()["c"]
+            draft_cnt = conn.execute("SELECT COUNT(*) AS c FROM draft_tasks WHERE article_date = ?", (slot_key,)).fetchone()["c"]
+            log_cnt = conn.execute("SELECT COUNT(*) AS c FROM task_logs WHERE date LIKE '2026-12-12%'").fetchone()["c"]
+        self.assertIsNotNone(art)
+        self.assertEqual(art["title"], "HTTPS 同步端到端文章")
+        self.assertEqual(art["status"], "draft_uploaded")
+        self.assertEqual(news_cnt, 1)
+        self.assertEqual(draft_cnt, 1)
+        self.assertGreaterEqual(log_cnt, 3)
 
 
 if __name__ == "__main__":

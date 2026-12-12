@@ -1,4 +1,4 @@
-"""AI Media Debian FastAPI backend & Chinese Admin UI server (v1.4.0).
+"""AI Media Debian FastAPI backend & Chinese Admin UI server (v1.5.0).
 
 Hard constraints:
 - All persistent data under DATA_DIR (/data -> /opt/ai-media/data).
@@ -49,15 +49,15 @@ from .routers import (
     logs,
     news,
     publish_records,
+    sync,
     system,
 )
 from .services.background import daily_backup_loop, draft_retry_loop
-from .utils import is_wechat_configured_from_cfg
+from .utils import APP_VERSION, is_wechat_configured_from_cfg
 from .wechat import PUBLISH_MODE, upload_wechat_draft
 
 logger = logging.getLogger("ai_media.main")
 
-APP_VERSION = "1.4.0"
 APP_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = APP_DIR / "templates"
 STATIC_DIR = APP_DIR / "static"
@@ -125,6 +125,8 @@ async def admin_auth_middleware(request: Request, call_next):
     path = request.url.path
     if path in AUTH_EXEMPT_PATHS or path.startswith(AUTH_EXEMPT_PREFIXES):
         return await call_next(request)
+    if path.startswith("/api/sync/"):
+        return await call_next(request)
     if is_localhost_request(request) and (
         path.startswith("/api/internal/")
         or path.startswith("/api/wechat/draft/")
@@ -158,6 +160,7 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR), check_dir=False), na
 
 app.include_router(auth.router)
 app.include_router(ingest.router)
+app.include_router(sync.router)
 app.include_router(news.router)
 app.include_router(articles.router)
 app.include_router(drafts.router)

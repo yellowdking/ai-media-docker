@@ -41,19 +41,32 @@ jobs:
       - name: Build Docker image
         run: docker build -t ai-media-server:ci .
 
-      - name: Docker smoke test (non-root container + /health)
+      - name: Docker smoke test (non-root container + /health + /api/sync/status)
         run: |
+          VER=$(tr -d '[:space:]' < VERSION)
           TMP_DATA=$(mktemp -d)
           chmod 777 "$TMP_DATA"
           docker run -d --name ai-media-smoke -p 127.0.0.1:18088:8000 \
             -v "$TMP_DATA:/data" \
             -e ADMIN_PASSWORD=ci-smoke-pass \
             -e SESSION_SECRET=ci-smoke-secret \
+            -e SYNC_TOKEN=ci-smoke-sync-token \
             ai-media-server:ci
           trap 'docker rm -f ai-media-smoke || true; rm -rf "$TMP_DATA"' EXIT
           for i in $(seq 1 20); do
-            if python3 -c "import json,urllib.request; d=json.loads(urllib.request.urlopen('http://127.0.0.1:18088/health', timeout=2).read()); assert d['status']=='ok' and d['version']=='1.4.0' and d['publish_mode']=='draft_only'" 2>/dev/null; then
+            if python3 -c "import json,urllib.request,urllib.error; d=json.loads(urllib.request.urlopen('http://127.0.0.1:18088/health', timeout=2).read()); assert d['status']=='ok' and d['version']=='$VER' and d['publish_mode']=='draft_only'" 2>/dev/null; then
               docker exec ai-media-smoke id | grep -q 'uid=10001'
+              python3 -c "
+import json, urllib.request, urllib.error
+try:
+    urllib.request.urlopen('http://127.0.0.1:18088/api/sync/status', timeout=2)
+    raise AssertionError('expected 401 without SYNC_TOKEN')
+except urllib.error.HTTPError as e:
+    assert e.code == 401, e.code
+req = urllib.request.Request('http://127.0.0.1:18088/api/sync/status', headers={'Authorization': 'Bearer ci-smoke-sync-token'})
+res = json.loads(urllib.request.urlopen(req, timeout=2).read())
+assert res['ok'] is True and res['version'] == '$VER' and res['publish_mode'] == 'draft_only'
+"
               echo "Docker non-root smoke test passed."
               exit 0
             fi

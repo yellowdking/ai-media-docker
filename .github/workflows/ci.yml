@@ -72,7 +72,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -84,21 +83,14 @@ jobs:
           DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           VER=$(tr -d '[:space:]' < VERSION)
-          REPO_LOWER=$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "repo_lower=${REPO_LOWER}" >> "$GITHUB_OUTPUT"
 
-          TAGS=$(printf '%s\n%s\n%s' \
-            "ghcr.io/${REPO_LOWER}:latest" \
-            "ghcr.io/${REPO_LOWER}:v${VER}" \
-            "ghcr.io/${REPO_LOWER}:${VER}")
-
+          TAGS=""
           if [ -n "$DH_USER" ] && [ -n "$DH_TOKEN" ]; then
             DH_USER_LOWER=$(printf '%s' "$DH_USER" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
             echo "dockerhub_enabled=true" >> "$GITHUB_OUTPUT"
             echo "dh_user_lower=${DH_USER_LOWER}" >> "$GITHUB_OUTPUT"
-            TAGS=$(printf '%s\n%s\n%s\n%s' \
-              "$TAGS" \
+            TAGS=$(printf '%s\n%s\n%s' \
               "${DH_USER_LOWER}/ai-media-server:latest" \
               "${DH_USER_LOWER}/ai-media-server:v${VER}" \
               "${DH_USER_LOWER}/ai-media-server:${VER}")
@@ -116,13 +108,6 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Log in to Docker Hub (if secrets configured)
         if: steps.meta.outputs.dockerhub_enabled == 'true'
         uses: docker/login-action@v3
@@ -130,7 +115,8 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build & push container images (GHCR + Docker Hub)
+      - name: Build & push container images (Docker Hub)
+        if: steps.meta.outputs.dockerhub_enabled == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .

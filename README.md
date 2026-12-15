@@ -1,11 +1,14 @@
-# 资讯后台管理系统（v1.5.0）
+# 资讯后台管理系统（v1.5.1）
 
 轻量级自托管 Debian Docker 服务，专为 **本地采集生产 + Debian VPS 接收、一键翻译、在线编辑与微信草稿箱管理** 架构打造，直接拉取预构建镜像运行，无需在服务器本地编译。
 
 ## 核心特性
 
 - **零付费 AI API / 零模型 SDK**：容器内仅运行 FastAPI + SQLite（WAL 模式）+ `httpx`，绝不调用任何大模型 API。
-- **v1.5.0 核心升级**：
+- **v1.5.1 核心升级**：
+  - **已推文章去重与槽位查询接口（`GET /api/sync/published`）**：同步客户端采集前可拉取服务端已发布标题、来源 URL 与当日已占篇次列表（`next_slot`），避免额外或重跑批次重复选题/推旧稿；
+  - **严格 3 天自动清理**：`data_retain_days` 与 `backup_retain_count` 默认统一收紧为 `3`，按显式 `YYYY-MM-DD` 日期前缀清理超过 3 天的过期缓存、文章目录与数据库历史记录。
+- **v1.5.0 核心特性**：
   - **HTTPS Bearer-Token 同步接口（`GET /api/sync/status`、`POST /api/sync/articles/{date}`）**：通过 `.env` 配置专用 `SYNC_TOKEN`，支持 Windows 端经 HTTPS 直接安全上传文章 6 文件及元数据并触发入库与草稿推送，无需依赖 SSH/SFTP；`SYNC_TOKEN` 与后台管理员会话权限严格隔离。
 - **v1.4.0 核心特性**：
   - **文章推送前在线编辑（`PUT /api/articles/{date}`）**：支持在线修改标题、副标题、分类、作者与 Markdown 正文，使用纯标准库渲染并经白名单清洗为微信兼容 HTML，原子落盘后自动刷新为可重推状态；
@@ -23,9 +26,9 @@
 - **独立登录页 + HMAC-SHA256 Cookie 会话认证**：
   - 提供独立中文登录页与 `HttpOnly` + `SameSite=Lax` 的 `ai_media_session` Cookie，支持每 IP 滑窗防爆破限流与 HTTP Basic Auth；
   - 仅绑定宿主机回环 `127.0.0.1:8088:8000`，公网经由 Nginx Proxy Manager 反代 `http://ai-media-server:8000`；`app_secret` 脱敏返回。
-- **小硬盘友好（推完自动清图 + 7 天自动清理）**：
+- **小硬盘友好（推完自动清图 + 3 天自动清理）**：
   - 真实推送微信草稿成功后**自动清理**该篇文章的本地图片文件及 `incoming/` 缓存并记录释放空间；
-  - 后台每小时自动检查并清理超过保留天数（默认 **7 天**）的 `incoming/`、`articles/` 及历史 SQLite 记录，备份默认保留最新 **7 份**。
+  - 后台每小时自动检查并清理超过保留天数（默认 **3 天**）的 `incoming/`、`articles/` 及历史 SQLite 记录，备份默认保留最新 **3 份**。
 
 ---
 

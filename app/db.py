@@ -35,8 +35,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "wechat_mock_mode": "true",
     "wechat_publish_mode": "draft_only",
     "auto_backup_enabled": "true",
-    "backup_retain_count": "7",
-    "data_retain_days": "7",
+    "backup_retain_count": "3",
+    "data_retain_days": "3",
     "draft_retry_enabled": "true",
     "draft_retry_max_attempts": "5",
     "site_name": "资讯后台管理系统",
@@ -285,6 +285,16 @@ def init_db() -> None:
             WHERE stage = 'win_sync' AND status = 'running'
             """
         )
+        # One-time migration: tighten legacy 7-day defaults to 3 days on upgrade to v1.5.1
+        mig_cur = conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('retention_v151_migrated', 'true', ?)",
+            (ts,),
+        )
+        if mig_cur.rowcount:
+            conn.execute(
+                "UPDATE settings SET value = '3', updated_at = ? WHERE key IN ('data_retain_days', 'backup_retain_count') AND value = '7'",
+                (ts,),
+            )
 
 
 def get_db_health() -> dict[str, Any]:
@@ -462,12 +472,12 @@ def has_scheduled_backup_today() -> bool:
 
 
 def cleanup_old_data(retain_days: int | None = None, trigger: str = "scheduled") -> dict[str, Any]:
-    """Delete incoming/ and articles/ folders and SQLite records older than `retain_days` (default 7)."""
+    """Delete incoming/ and articles/ folders and SQLite records older than `retain_days` (default 3)."""
     dirs = ensure_data_dirs()
     with get_conn() as conn:
         cfg = get_settings_dict(conn)
-        days = max(1, int(retain_days if retain_days is not None else (cfg.get("data_retain_days", "7") or "7")))
-        backup_retain = max(3, int(cfg.get("backup_retain_count", "7") or "7"))
+        days = max(1, int(retain_days if retain_days is not None else (cfg.get("data_retain_days", "3") or "3")))
+        backup_retain = max(3, int(cfg.get("backup_retain_count", "3") or "3"))
 
     cutoff_date = (now_shanghai() - timedelta(days=days)).strftime("%Y-%m-%d")
     removed_incoming: list[str] = []
@@ -491,7 +501,7 @@ def cleanup_old_data(retain_days: int | None = None, trigger: str = "scheduled")
         if not bucket_dir.exists():
             continue
         for child in sorted(bucket_dir.iterdir()):
-            if child.is_dir() and DATE_DIR_RE.match(child.name) and child.name < cutoff_date:
+            if child.is_dir() and DATE_DIR_RE.match(child.name) and child.name[:10] < cutoff_date:
                 freed_bytes += _dir_size(child)
                 shutil.rmtree(child, ignore_errors=True)
                 removed_list.append(child.name)
@@ -511,7 +521,7 @@ def cleanup_old_data(retain_days: int | None = None, trigger: str = "scheduled")
         for table, col in table_date_cols:
             if not _table_exists(conn, table):
                 continue
-            cur = conn.execute(f"DELETE FROM {table} WHERE {col} != '' AND {col} < ?", (cutoff_date,))
+            cur = conn.execute(f"DELETE FROM {table} WHERE {col} != '' AND substr({col}, 1, 10) < ?", (cutoff_date,))
             if cur.rowcount:
                 db_deleted[table] = cur.rowcount
 

@@ -1,4 +1,4 @@
-"""AI Media Debian FastAPI backend & Chinese Admin UI server (v1.5.0).
+"""AI Media Debian FastAPI backend & Chinese Admin UI server (v1.5.1).
 
 Hard constraints:
 - All persistent data under DATA_DIR (/data -> /opt/ai-media/data).
@@ -200,8 +200,8 @@ def _build_health_sync() -> dict[str, Any]:
             "daily_cleanup": True,
             "draft_retry": True,
         },
-        "data_retain_days": int(cfg.get("data_retain_days", "7") or "7"),
-        "backup_retain_count": int(cfg.get("backup_retain_count", "7") or "7"),
+        "data_retain_days": int(cfg.get("data_retain_days", "3") or "3"),
+        "backup_retain_count": int(cfg.get("backup_retain_count", "3") or "3"),
         "time": now_iso(),
     }
 

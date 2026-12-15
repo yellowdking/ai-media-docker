@@ -1614,8 +1614,8 @@ async function loadSettingsAndBackups(prefetchedConfig = null) {
   document.getElementById('cfg-mock-mode').value = String(Boolean(cfg.wechat_mock_mode));
   document.getElementById('cfg-draft-retry').value = String(Boolean(cfg.draft_retry_enabled));
   document.getElementById('cfg-retry-max').value = Number(cfg.draft_retry_max_attempts || 5);
-  document.getElementById('cfg-data-retain-days').value = Number(cfg.data_retain_days || 7);
-  document.getElementById('cfg-retain').value = Number(cfg.backup_retain_count || 7);
+  document.getElementById('cfg-data-retain-days').value = Number(cfg.data_retain_days || 3);
+  document.getElementById('cfg-retain').value = Number(cfg.backup_retain_count || 3);
   document.getElementById('cfg-site-name').value = cfg.site_name || DEFAULT_SITE_NAME;
 
   applySiteBranding(cfg.site_name);

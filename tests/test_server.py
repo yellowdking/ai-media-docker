@@ -1,4 +1,4 @@
-"""Unit tests for AI Media Docker server (v1.5.0: HTTPS Bearer sync API, security hardening, edit/batch APIs)."""
+"""Unit tests for AI Media Docker server (v1.5.1: 3-day retention, published dedup API, HTTPS Bearer sync)."""
 
 from __future__ import annotations
 
@@ -122,12 +122,27 @@ class ServerCoreTestCase(unittest.TestCase):
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
             }
         self.assertEqual(cfg["wechat_publish_mode"], "draft_only")
-        self.assertEqual(cfg["data_retain_days"], "7")
-        self.assertEqual(cfg["backup_retain_count"], "7")
+        self.assertEqual(cfg["data_retain_days"], "3")
+        self.assertEqual(cfg["backup_retain_count"], "3")
         self.assertEqual(cfg["site_name"], "资讯后台管理系统")
         self.assertIn("idx_news_category", idx_names)
         self.assertIn("idx_task_logs_stage_status", idx_names)
         self.assertIn("idx_draft_status_retry", idx_names)
+
+        # Verify v1.5.1 one-time migration converts legacy '7' -> '3' once, then preserves custom values
+        ts = db.now_iso()
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM settings WHERE key = 'retention_v151_migrated'")
+            conn.execute("UPDATE settings SET value = '7' WHERE key IN ('data_retain_days', 'backup_retain_count')")
+        db.init_db()
+        with db.get_conn() as conn:
+            cfg_mig = db.get_settings_dict(conn)
+            self.assertEqual(cfg_mig["data_retain_days"], "3")
+            self.assertEqual(cfg_mig["backup_retain_count"], "3")
+            conn.execute("UPDATE settings SET value = '10', updated_at = ? WHERE key = 'data_retain_days'", (ts,))
+        db.init_db()
+        with db.get_conn() as conn:
+            self.assertEqual(db.get_settings_dict(conn)["data_retain_days"], "10")
 
     def test_legacy_site_name_migration_preserves_custom(self) -> None:
         ts = db.now_iso()
@@ -681,29 +696,42 @@ class ServerCoreTestCase(unittest.TestCase):
         self.assertFalse(res2["existed"])
 
     def test_cleanup_old_data_removes_expired_incoming_and_articles(self) -> None:
+        from datetime import timedelta
+
         dirs = db.ensure_data_dirs()
-        old_inc = dirs["incoming"] / "2020-01-01"
-        old_art = dirs["articles"] / "2020-01-01-02"
+        today_dt = db.now_shanghai().date()
+        expired_base = (today_dt - timedelta(days=4)).strftime("%Y-%m-%d")
+        boundary_base = (today_dt - timedelta(days=3)).strftime("%Y-%m-%d")
+
+        old_inc = dirs["incoming"] / expired_base
+        old_art = dirs["articles"] / f"{expired_base}-02"
+        bnd_art = dirs["articles"] / f"{boundary_base}-01"
         keep_inc = dirs["incoming"] / db.today_str()
         keep_art = dirs["articles"] / db.today_str()
-        for p in (old_inc, old_art, keep_inc, keep_art):
+        for p in (old_inc, old_art, bnd_art, keep_inc, keep_art):
             p.mkdir(parents=True, exist_ok=True)
             (p / "sample.txt").write_text("hello", encoding="utf-8")
 
         ts = db.now_iso()
         with db.get_conn() as conn:
             conn.execute(
-                "INSERT INTO articles (date, title, status, ingested_at, updated_at) VALUES ('2020-01-01-02', 'Old', 'ready', ?, ?)",
-                (ts, ts),
+                "INSERT INTO articles (date, title, status, ingested_at, updated_at) VALUES (?, 'Old', 'ready', ?, ?)",
+                (f"{expired_base}-02", ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO articles (date, title, status, ingested_at, updated_at) VALUES (?, 'Boundary', 'ready', ?, ?)",
+                (f"{boundary_base}-01", ts, ts),
             )
 
-        res = db.cleanup_old_data(retain_days=7, trigger="manual")
+        res = db.cleanup_old_data(trigger="manual")
         self.assertTrue(res["ok"])
-        self.assertEqual(res["removed_incoming"], ["2020-01-01"])
-        self.assertEqual(res["removed_articles"], ["2020-01-01-02"])
+        self.assertEqual(res["retain_days"], 3)
+        self.assertEqual(res["removed_incoming"], [expired_base])
+        self.assertEqual(res["removed_articles"], [f"{expired_base}-02"])
         self.assertEqual(res["db_deleted"].get("articles"), 1)
         self.assertFalse(old_inc.exists())
         self.assertFalse(old_art.exists())
+        self.assertTrue(bnd_art.exists())
         self.assertTrue(keep_inc.exists())
         self.assertTrue(keep_art.exists())
 
@@ -1211,15 +1239,15 @@ class ServerApiAuthAndCleanupTestCase(unittest.TestCase):
         self.assertEqual(r_304.status_code, 304)
 
         # Static assets MUST load unauthenticated so the login screen renders cleanly
-        r_css = self.client.get("/static/app.css?v=1.5.0")
+        r_css = self.client.get("/static/app.css?v=1.5.1")
         self.assertEqual(r_css.status_code, 200)
-        r_js = self.client.get("/static/app.js?v=1.5.0")
+        r_js = self.client.get("/static/app.js?v=1.5.1")
         self.assertEqual(r_js.status_code, 200)
 
         r_health = self.client.get("/health")
         self.assertEqual(r_health.status_code, 200)
         health_data = r_health.json()
-        self.assertEqual(health_data["version"], "1.5.0")
+        self.assertEqual(health_data["version"], "1.5.1")
         self.assertFalse(health_data["wechat_configured"])
         self.assertGreater(health_data["disk_usage_bytes"], 0)
         self.assertIn("disk_usage_human", health_data)
@@ -1332,7 +1360,7 @@ class ServerApiAuthAndCleanupTestCase(unittest.TestCase):
         self.assertEqual(self._login().status_code, 200)
         cfg0 = self.client.get("/api/config").json()
         self.assertFalse(cfg0["wechat_configured"])
-        self.assertEqual(cfg0["data_retain_days"], 7)
+        self.assertEqual(cfg0["data_retain_days"], 3)
         self.assertIn("disk_usage_human", cfg0)
         for removed_alias in ("app_id", "has_app_secret", "app_secret"):
             self.assertNotIn(removed_alias, cfg0)
@@ -1825,7 +1853,7 @@ class ServerApiAuthAndCleanupTestCase(unittest.TestCase):
             {
                 "ok": True,
                 "service": "ai-media-server",
-                "version": "1.5.0",
+                "version": "1.5.1",
                 "publish_mode": "draft_only",
             },
         )
@@ -1913,6 +1941,18 @@ class ServerApiAuthAndCleanupTestCase(unittest.TestCase):
         self.assertEqual(news_cnt, 1)
         self.assertEqual(draft_cnt, 1)
         self.assertGreaterEqual(log_cnt, 3)
+
+        # 7. GET /api/sync/published returns existing_slots, next_slot, published_titles, published_urls
+        self.assertEqual(self.client.get("/api/sync/published").status_code, 401)
+        r_pub = self.client.get("/api/sync/published?date=2026-12-12", headers=sync_headers)
+        self.assertEqual(r_pub.status_code, 200, r_pub.text)
+        pub_data = r_pub.json()
+        self.assertTrue(pub_data["ok"])
+        self.assertEqual(pub_data["date"], "2026-12-12")
+        self.assertEqual(pub_data["existing_slots"], [slot_key])
+        self.assertEqual(pub_data["next_slot"], 2)
+        self.assertIn("HTTPS 同步端到端文章", pub_data["published_titles"])
+        self.assertIn("https://example.com", pub_data["published_urls"])
 
 
 if __name__ == "__main__":

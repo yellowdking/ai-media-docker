@@ -50,8 +50,8 @@ def _build_public_config() -> dict[str, Any]:
         "wechat_mock_mode": cfg.get("wechat_mock_mode", "true").lower() == "true",
         "wechat_publish_mode": PUBLISH_MODE,
         "auto_backup_enabled": cfg.get("auto_backup_enabled", "true").lower() == "true",
-        "backup_retain_count": int(cfg.get("backup_retain_count", "7") or "7"),
-        "data_retain_days": int(cfg.get("data_retain_days", "7") or "7"),
+        "backup_retain_count": int(cfg.get("backup_retain_count", "3") or "3"),
+        "data_retain_days": int(cfg.get("data_retain_days", "3") or "3"),
         "backups_count": backups_count,
         "draft_retry_enabled": cfg.get("draft_retry_enabled", "true").lower() == "true",
         "draft_retry_max_attempts": int(cfg.get("draft_retry_max_attempts", "5") or "5"),
@@ -140,7 +140,7 @@ def _list_backups_sync() -> dict[str, Any]:
     return {
         "items": [dict(r) for r in rows],
         "count": len(rows),
-        "retain_count": int(cfg.get("backup_retain_count", "7") or "7"),
+        "retain_count": int(cfg.get("backup_retain_count", "3") or "3"),
     }
 
 

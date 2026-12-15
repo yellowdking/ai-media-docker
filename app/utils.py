@@ -18,7 +18,7 @@ except ImportError:  # pragma: no cover
 
 from .db import get_conn, get_settings_dict
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:-\d{2})?$")
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 REQUIRED_ARTICLE_FILES = (
